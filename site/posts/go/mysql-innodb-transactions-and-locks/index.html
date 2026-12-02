@@ -1,0 +1,826 @@
+<!DOCTYPE html><html dir="ltr" lang="zh-CN" class="overflow-y-scroll scroll-smooth"> <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="canonical" href="https://blog.yunmengspace.com/posts/go/mysql-innodb-transactions-and-locks/"><meta name="generator" content="Astro v6.4.2"><!-- Primary meta --><title>从一条 UPDATE 到 InnoDB 锁：重新理解 MySQL 事务底层 | 开发与阅读</title><meta name="title" content="从一条 UPDATE 到 InnoDB 锁：重新理解 MySQL 事务底层 | 开发与阅读"><meta name="description" content="沿着一条下单扣余额的 UPDATE 事务，从 Buffer Pool、redo/undo/binlog 两阶段提交、Doublewrite 防坏页走到 MVCC ReadView 与 InnoDB 锁机制，结合 MySQL 8.4.13 实测与 Go 并发实验梳理因果。"><meta name="author" content="博主"><link rel="sitemap" href="/sitemap-index.xml"><!-- Open Graph --><meta property="og:type" content="website"><meta property="og:site_name" content="开发与阅读"><meta property="og:title" content="从一条 UPDATE 到 InnoDB 锁：重新理解 MySQL 事务底层 | 开发与阅读"><meta property="og:description" content="沿着一条下单扣余额的 UPDATE 事务，从 Buffer Pool、redo/undo/binlog 两阶段提交、Doublewrite 防坏页走到 MVCC ReadView 与 InnoDB 锁机制，结合 MySQL 8.4.13 实测与 Go 并发实验梳理因果。"><meta property="og:url" content="https://blog.yunmengspace.com/posts/go/mysql-innodb-transactions-and-locks/"><meta property="og:image" content="https://blog.yunmengspace.com/og.png"><!-- Twitter / X --><meta property="twitter:card" content="summary_large_image"><meta property="twitter:url" content="https://blog.yunmengspace.com/posts/go/mysql-innodb-transactions-and-locks/"><meta property="twitter:title" content="从一条 UPDATE 到 InnoDB 锁：重新理解 MySQL 事务底层 | 开发与阅读"><meta property="twitter:description" content="沿着一条下单扣余额的 UPDATE 事务，从 Buffer Pool、redo/undo/binlog 两阶段提交、Doublewrite 防坏页走到 MVCC ReadView 与 InnoDB 锁机制，结合 MySQL 8.4.13 实测与 Go 并发实验梳理因果。"><meta property="twitter:image" content="https://blog.yunmengspace.com/og.png"><!-- RSS autodiscovery --><link rel="alternate" type="application/rss+xml" title="开发与阅读" href="https://blog.yunmengspace.com/rss.xml"><!-- Filled at runtime by theme.ts to match the current background colour --><meta name="theme-color" content=""><!-- Extra head content injected by child layouts (e.g. JSON-LD, article meta) -->  <meta property="og:type" content="article"> <meta property="article:published_time" content="2026-12-02T08:45:00.000Z"><script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"从一条 UPDATE 到 InnoDB 锁：重新理解 MySQL 事务底层 | 开发与阅读","datePublished":"2026-12-02T08:45:00.000Z","author":[{"@type":"Person","name":"博主"}]}</script> <!--
+      Inline FOUC-prevention script: sets data-theme on <html> before
+      the browser paints. Runs synchronously, no defer/async.
+    --><script>
+      (function () {
+        const stored = localStorage.getItem("theme");
+        const prefersDark = window.matchMedia(
+          "(prefers-color-scheme: dark)"
+        ).matches;
+        const theme = stored ?? (prefersDark ? "dark" : "light");
+        const root = document.firstElementChild;
+        root?.setAttribute("data-theme", theme);
+        root?.classList.toggle("dark", theme === "dark");
+        // Expose value so theme.ts can skip re-detection.
+        window.__theme = { value: theme };
+      })();
+    </script><meta name="astro-view-transitions-enabled" content="true"><meta name="astro-view-transitions-fallback" content="animate"><script type="module" src="/_astro/ClientRouter.astro_astro_type_script_index_0_lang.CAqDO0tx.js"></script><link rel="stylesheet" href="/_astro/Footer.Dp5e_wdb.css">
+<style>@keyframes astroFadeInOut{0%{opacity:1}to{opacity:0}}@keyframes astroFadeIn{0%{opacity:0;mix-blend-mode:plus-lighter}to{opacity:1;mix-blend-mode:plus-lighter}}@keyframes astroFadeOut{0%{opacity:1;mix-blend-mode:plus-lighter}to{opacity:0;mix-blend-mode:plus-lighter}}@keyframes astroSlideFromRight{0%{transform:translate(100%)}}@keyframes astroSlideFromLeft{0%{transform:translate(-100%)}}@keyframes astroSlideToRight{to{transform:translate(100%)}}@keyframes astroSlideToLeft{to{transform:translate(-100%)}}@media(prefers-reduced-motion){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}[data-astro-transition-scope]{animation:none!important}}
+</style><style>[data-astro-transition-scope="astro-36ssibgs-1"] { view-transition-name: mysql; }@layer astro { ::view-transition-old(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-2"] { view-transition-name: innodb; }@layer astro { ::view-transition-old(innodb) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(innodb) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(innodb) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(innodb) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-3"] { view-transition-name: \4E8B\52A1; }@layer astro { ::view-transition-old(\4E8B\52A1) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\4E8B\52A1) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\4E8B\52A1) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\4E8B\52A1) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-4"] { view-transition-name: \9501; }@layer astro { ::view-transition-old(\9501) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\9501) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\9501) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\9501) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-5"] { view-transition-name: mvcc; }@layer astro { ::view-transition-old(mvcc) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(mvcc) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(mvcc) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(mvcc) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-6"] { view-transition-name: \590D\4E60; }@layer astro { ::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style></head> <body class="bg-background font-app text-foreground selection:bg-accent/75 selection:text-accent-foreground flex min-h-svh flex-col">    <a id="skip-to-content" href="#main-content" class="bg-background text-accent absolute inset-s-16 -top-full z-50 px-3 py-2 backdrop-blur-lg transition-all focus:top-4"> 跳转到正文 </a> <header class="app-layout flex flex-col items-center justify-between sm:flex-row"> <div class="border-border bg-background relative flex w-full items-baseline justify-between border-b py-4 sm:items-center sm:py-6"> <a href="/" class="absolute py-1 text-xl leading-8 font-semibold whitespace-nowrap sm:static sm:my-auto sm:text-2xl sm:leading-none"> 开发与阅读 </a> <nav id="nav-menu" class="flex w-full flex-col items-center sm:ms-2 sm:flex-row sm:justify-end sm:space-x-4 sm:py-0"> <button id="menu-btn" class="focus-outline self-end p-2 sm:hidden" aria-label="打开菜单" aria-expanded="false" aria-controls="menu-items" data-label-open="打开菜单" data-label-close="关闭菜单"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden" viewBox="0 0 24 24" id="close-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M18 6 6 18M6 6l12 12" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="icon icon-tabler icons-tabler-outline icon-tabler-menu-deep" viewBox="0 0 24 24" id="menu-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 6h16M7 12h13M10 18h10" /></svg> </button> <ul id="menu-items" class="[&>li>a]:hover:text-accent mt-4 hidden w-44 grid-cols-2 place-content-center gap-2 sm:mt-0 sm:flex sm:w-auto sm:gap-x-5 sm:gap-y-0 sm:[&>li]:h-8 [&>li>a]:block [&>li>a]:px-4 [&>li>a]:py-3 [&>li>a]:text-center [&>li>a]:font-medium sm:[&>li>a]:px-2 sm:[&>li>a]:py-1"> <li class="col-span-2"> <a href="/posts/" class="active-nav"> 文章 </a> </li> <li class="col-span-2"> <a href="/categories/">
+栏目
+</a> </li> <li class="col-span-2"> <a href="/about/"> 关于 </a> </li> <li class="col-span-2"> <a href="/archives/" title="归档" aria-label="归档" class="group inline-flex items-center gap-1 hover:text-accent focus-outline flex size-full justify-center p-3 sm:relative sm:size-8 sm:p-0">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden sm:absolute sm:top-1/2 sm:left-1/2 sm:block sm:size-6 sm:-translate-x-1/2 sm:-translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v0a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4" /></svg> <span class="sm:sr-only">归档</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <a href="/search/" title="搜索" aria-label="搜索" class="group inline-flex items-center gap-1 hover:text-accent focus-outline relative size-8">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-1/2 left-1/2 size-6 -translate-x-1/2 -translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M21 21l-6-6" /></svg> <span class="sr-only">搜索</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <button id="theme-btn" class="focus-outline hover:[&>svg]:stroke-accent relative size-12 p-4 sm:size-8" title="切换深浅色" aria-label="auto" aria-live="polite"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 3h.393a7.5 7.5 0 0 0 7.92 12.446A9 9 0 1 1 12 2.992z" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M14.828 14.828a4 4 0 1 0-5.656-5.656 4 4 0 0 0 5.656 5.656M6.343 17.657l-1.414 1.414M6.343 6.343 4.929 4.929M17.657 6.343l1.414-1.414M17.657 17.657l1.414 1.414M4 12H2M12 4V2M20 12h2M12 20v2" /></svg> </button> </li> </ul> </nav> </div> </header> <script type="module">function c(){const e=document.querySelector("#menu-btn"),t=document.querySelector("#menu-items"),n=document.querySelector("#menu-icon"),s=document.querySelector("#close-icon");if(!e||!t||!n||!s)return;const a=e.dataset.labelOpen??"Open menu",l=e.dataset.labelClose??"Close menu";e.addEventListener("click",()=>{const o=e.getAttribute("aria-expanded")==="true";e.setAttribute("aria-expanded",o?"false":"true"),e.setAttribute("aria-label",o?a:l),t.classList.toggle("hidden"),t.classList.toggle("grid"),n.classList.toggle("hidden"),s.classList.toggle("hidden")})}c();document.addEventListener("astro:after-swap",c);</script> <div class="app-layout flex items-center justify-start"><a id="back-button" href="/" class="group inline-flex items-center gap-1 hover:text-accent focus-outline hover:text-foreground/75 -ms-2 mt-8 mb-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="m15 6-6 6 6 6" /></svg><span>返回列表</span> </a></div><script type="module">function o(){const t=document.querySelector("#back-button"),e=sessionStorage.getItem("backUrl");e&&t&&(t.href=e)}document.addEventListener("astro:page-load",o);o();</script> <main id="main-content" class="app-layout" data-pagefind-body> <a href="/categories/go/" class="text-accent mb-4 block w-fit text-sm font-medium" data-pagefind-filter="栏目"> Go </a>  <h1 style="view-transition-name:u004eceu004e00u006761-update-u005230-inno-db-u009501u00ff1au0091cdu0065b0u007406u0089e3-my-sql-u004e8bu0052a1u005e95u005c42" class="text-foreground inline-block text-2xl leading-snug font-bold sm:text-3xl"> 从一条 UPDATE 到 InnoDB 锁：重新理解 MySQL 事务底层 </h1> <div class="my-2 flex items-center gap-2"> <div class="text-muted-foreground flex items-center gap-x-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 min-w-5.5" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM16 3v4M8 3v4M4 11h16M7 14h.013M10.01 14h.005M13.01 14h.005M16.015 14h.005M13.015 17h.005M7.01 17h.005M10.01 17h.005" /></svg>  <time class="text-sm sm:text-base" datetime="2026-12-02T08:45:00.000Z"> 2026 年 12 月 2 日 </time> </div> <span aria-hidden="true" class="text-muted-foreground max-sm:hidden hidden">
+|
+</span>  </div> <article id="article" class="mt-8 w-full app-prose max-w-app prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)"> <p>写 Go 业务代码时，很容易习惯性地把数据库事务当成一层 <code>db.Transaction</code> 回调：里面写几句 <code>UPDATE</code>，外面判个 <code>err != nil</code> 就觉得稳了。直到真正去追“断电为什么不会丢单”“全表扫描怎么拖垮了线上缓存”“三条普通 <code>INSERT</code> 为什么会死锁”，把 InnoDB 内存、日志和锁顺着同一条语句串了一遍，才明白这些机制不是孤立背出来的概念，而是每解决一个问题后，顺手撞出的下一个问题的答案。</p>
+<p>本文从一条最普通的下单扣余额事务出发，沿着“遇到瓶颈 → 引入机制 → 引发新问题”的顺序推进。文中的所有参数、磁盘文件清单、<code>performance_schema.data_locks</code>、<code>SHOW ENGINE INNODB STATUS</code> 与 Go 并发实测输出，均以 <strong>MySQL 8.4.13（InnoDB，macOS arm64 容器）</strong> 为基线，配套可运行代码位于仓库 <code>examples/go/mysql/tx-locks/main.go</code>。</p>
+<h2 id="目录">目录</h2>
+<p></p><details><summary>展开文章目录</summary><p></p>
+<ul>
+<li><a href="#%E4%B8%80%E6%9D%A1%E5%8F%AA%E6%9C%89%E4%B8%A4%E8%A1%8C%E7%9A%84%E4%B8%8B%E5%8D%95%E4%BA%8B%E5%8A%A1">一条只有两行的下单事务</a></li>
+<li><a href="#%E6%8A%8A%E7%A3%81%E7%9B%98%E9%9A%8F%E6%9C%BA%E5%86%99%E6%8C%A1%E5%9C%A8%E5%86%85%E5%AD%98%E9%87%8Cbuffer-pool">把磁盘随机写挡在内存里：Buffer Pool</a>
+<ul>
+<li><a href="#%E5%85%A8%E8%A1%A8%E6%89%AB%E6%8F%8F%E5%B8%A6%E6%9D%A5%E7%9A%84%E7%BC%93%E5%AD%98%E6%B1%A1%E6%9F%93%E4%B8%8E%E5%86%B7%E7%83%AD%E5%88%86%E5%8C%BA">全表扫描带来的缓存污染与冷热分区</a></li>
+</ul>
+</li>
+<li><a href="#%E5%86%85%E5%AD%98%E6%96%AD%E7%94%B5%E4%B8%A2%E6%95%B0%E6%8D%AEwal-%E4%B8%8E-redo-log">内存断电丢数据：WAL 与 <code>redo log</code></a>
+<ul>
+<li><a href="#%E5%88%B7%E7%9B%98%E5%86%99%E5%88%B0%E4%B8%80%E5%8D%8A%E6%96%AD%E7%94%B5doublewrite-buffer">刷盘写到一半断电：Doublewrite Buffer</a></li>
+</ul>
+</li>
+<li><a href="#%E5%9B%9E%E6%BB%9A%E4%B8%8E%E5%90%8C%E9%A1%B5%E5%B9%B6%E5%8F%91%E4%B8%BA%E4%BB%80%E4%B9%88-undo-log-%E4%B9%9F%E8%A6%81%E5%86%99-redo-log">回滚与同页并发：为什么 <code>undo log</code> 也要写 <code>redo log</code></a></li>
+<li><a href="#%E4%B8%BB%E4%BB%8E%E5%90%8C%E6%AD%A5%E7%9A%84%E8%A3%82%E7%BC%9Dbinlog-%E4%B8%8E%E4%B8%A4%E9%98%B6%E6%AE%B5%E6%8F%90%E4%BA%A4">主从同步的裂缝：<code>binlog</code> 与两阶段提交</a></li>
+<li><a href="#%E4%B8%8D%E6%83%B3%E8%A2%AB%E5%86%99%E9%98%BB%E5%A1%9E%E7%9A%84%E6%99%AE%E9%80%9A%E6%9F%A5%E8%AF%A2mvcc-%E4%B8%8E-readview">不想被写阻塞的普通查询：MVCC 与 <code>ReadView</code></a></li>
+<li><a href="#%E5%BF%AB%E7%85%A7%E8%AF%BB%E6%8C%A1%E4%B8%8D%E4%BD%8F%E7%9A%84%E5%B9%B6%E5%8F%91%E5%86%99%E6%9B%B4%E6%96%B0%E4%B8%A2%E5%A4%B1%E4%B8%8E-innodb-%E9%94%81">快照读挡不住的并发写：更新丢失与 InnoDB 锁</a>
+<ul>
+<li><a href="#1-rr-%E4%B8%8B%E4%BE%9D%E7%84%B6%E5%8F%91%E7%94%9F%E7%9A%84%E6%9B%B4%E6%96%B0%E4%B8%A2%E5%A4%B1">1. RR 下依然发生的更新丢失</a></li>
+<li><a href="#2-%E5%8A%A0%E4%BA%86%E8%A1%8C%E9%94%81%E5%8D%B4%E6%8C%A1%E4%B8%8D%E4%BD%8F%E6%96%B0%E6%8F%92%E5%85%A5%E9%97%B4%E9%9A%99%E9%94%81%E4%B8%8E%E4%B8%B4%E9%94%AE%E9%94%81">2. 加了行锁却挡不住新插入：间隙锁与临键锁</a></li>
+</ul>
+</li>
+<li><a href="#%E9%97%B4%E9%9A%99%E9%94%81%E7%9A%84%E5%8F%8D%E5%99%AC%E4%B8%89%E6%9D%A1%E6%99%AE%E9%80%9A-insert-%E5%BC%95%E5%8F%91%E7%9A%84%E6%AD%BB%E9%94%81">间隙锁的反噬：三条普通 <code>INSERT</code> 引发的死锁</a></li>
+<li><a href="#%E5%9B%9E%E7%9C%8B-rc-%E4%B8%8E-rr-%E7%9A%84%E5%B7%A5%E7%A8%8B%E5%8F%96%E8%88%8D">回看 RC 与 RR 的工程取舍</a></li>
+</ul>
+<p></p></details><p></p>
+<h2 id="一条只有两行的下单事务">一条只有两行的下单事务</h2>
+<p>先看一个再常规不过的事务：扣减账户余额，同时把订单标为已支付。</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="sql"><code><span class="line"><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">BEGIN</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">;</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">UPDATE</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> accounts </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">SET</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> balance </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">=</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 900</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> WHERE</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> id </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">=</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 1</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">;  </span><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">-- 原余额 1000</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">UPDATE</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> orders   </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">SET</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> status</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">  =</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 2</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">   WHERE</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> id </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">=</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 1001</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">;</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">COMMIT</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">;</span></span></code></pre>
+<p>InnoDB 把表数据和索引保存在磁盘的 <code>.ibd</code> 文件里，并按 <strong>16 KB</strong> 切成一个个数据页。这两条 <code>UPDATE</code> 真正改动的其实只有十几个字节，但 <code>accounts</code> 所在的数据页和 <code>orders</code> 所在的数据页在磁盘上相隔甚远。如果每次读写都直接落到磁盘 <code>.ibd</code> 原位置，高并发下单时海量随机 IO 很快就会把磁盘打满。</p>
+<h2 id="把磁盘随机写挡在内存里buffer-pool">把磁盘随机写挡在内存里：Buffer Pool</h2>
+<p>想避开直接操作磁盘，最自然的做法是在内存里划出一块缓存池。InnoDB 启动时会向操作系统申请一大块连续内存（生产环境通常占机器内存的 60%～80%），这就是 <strong>Buffer Pool</strong>。</p>
+<p>Buffer Pool 内部并不是光秃秃的 16 KB 格子，而是把内存配对分成**控制块（约 800 字节，存页号、时间戳和链表指针）**与 <strong>16 KB 缓存页</strong>。读写流程因此变成了两层：</p>
+<ul>
+<li>读数据时，先查内存哈希表 <code>(space_id, page_no)</code>，命中就直接读内存；未命中才从磁盘加载整页进来。</li>
+<li>改数据时，绝不直接改磁盘 <code>.ibd</code>，而是改 Buffer Pool 里的内存页（修改过的页称为<strong>脏页</strong>），后台线程攒成一批再异步刷盘。</li>
+</ul>
+<p>内存容量总是远小于磁盘，InnoDB 用控制块里的指针串起了 <strong>3 条双向链表</strong> 来管理这些格子。所有调度只改 8 字节指针，16 KB 缓存页本身在内存原地不动：</p>
+<ul>
+<li><strong><code>Free</code> 链表</strong>：串起尚未装入数据的空闲控制块。</li>
+<li><strong><code>Flush</code> 链表</strong>：串起已被修改、等待后台刷回磁盘的脏页控制块。</li>
+<li><strong><code>LRU</code> 链表</strong>：当空闲格子用尽时，决定淘汰哪一个最不常用的老页。</li>
+</ul>
+<h3 id="全表扫描带来的缓存污染与冷热分区">全表扫描带来的缓存污染与冷热分区</h3>
+<p>如果 <code>LRU</code> 链表只是简单的“新页插头部、满了踢尾部”，很快就会撞上一个经典问题：后台突然跑了一条全表扫描，一口气顺着磁盘读进 12 GB 历史冷页。这些只读一次的冷页每次进来都插在最头部，会把 10 GB Buffer Pool 里原本高频命中的热点订单页全部从尾部挤出内存，全站查询瞬间退化成磁盘 IO。</p>
+<p>InnoDB 的解法是把 <code>LRU</code> 链表按 <strong>5 : 3</strong> 劈成 <strong>Young 热区（5/8）</strong> 和 <strong>Old 冷区（3/8）</strong>，并配上一道时间窗口。本地 <code>mysql:8.4.13</code> 的默认配置如下：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>innodb_buffer_pool_size = 134217728   -- 128 MB</span></span>
+<span class="line"><span>innodb_old_blocks_pct   = 37          -- Old 冷区占 3/8</span></span>
+<span class="line"><span>innodb_old_blocks_time  = 1000        -- 1000 ms 防误升窗口</span></span>
+<span class="line"><span>innodb_flush_method     = O_DIRECT    -- 绕过 OS Page Cache</span></span></code></pre>
+<p>结合源码 <code>storage/innobase/buf/buf0lru.cc</code>（<code>buf_LRU_add_block</code>）与 <code>buf0buf.cc</code>（<code>buf_page_make_young_if_needed</code>），整个防污染过程非常克制：</p>
+<ol>
+<li>新从磁盘加载的页不插在链表最头部，而是插在 <strong>Old 冷区入口</strong>。</li>
+<li>全表扫描虽然会在 1 毫秒内连续读取同一页里的几十行，但因停留时间未跨过 <strong><code>1000 ms</code></strong> 门槛，不会晋升到 Young 热区。</li>
+<li>冷区装满时，新冷页只在 <strong>Old 尾部</strong> 淘汰旧冷页（若尾页碰巧是脏页则先刷盘腾位），Young 热区的 5/8 热点页始终纹丝不动；只有隔了 1 秒之后再次被访问的真热点，才会被挪到 Young 头部。</li>
+</ol>
+<h2 id="内存断电丢数据wal-与-redo-log">内存断电丢数据：WAL 与 <code>redo log</code></h2>
+<p>Buffer Pool 解决了吞吐，却立刻留下了一个致命缺口：下单事务改完内存脏页就返回“支付成功”，如果 1 秒后机房断电、内存清空，这批已提交但尚未刷回 <code>.ibd</code> 的数据就彻底丢了。</p>
+<p>既然不能在每次 <code>COMMIT</code> 时把 16 KB 脏页随机写回 <code>.ibd</code>，InnoDB 采用了 <strong>WAL（Write-Ahead Logging）</strong> 思路：在提交返回前，先把“哪一个表空间、哪一页、哪个偏移量改了哪些字节”这一小段增量，<strong>顺序追加写</strong>入磁盘专用的 <strong><code>redo log</code></strong> 文件并 <code>fsync</code> 落盘。磁盘顺序写远快于随机写，写入量也从 16 KB 降到了几十字节。</p>
+<p>重启恢复时，InnoDB 依靠全局递增的日志序列号 <strong>LSN（Log Sequence Number）</strong> 校对进度：数据页页头记录了上次刷盘时的 <strong><code>FIL_PAGE_LSN</code></strong>，全局记录了已安全落盘的 <strong><code>checkpoint LSN</code></strong>。重启时只需从 <code>checkpoint LSN</code> 往后扫描 <code>redo log</code>，凡是遇到 <code>redo LSN > FIL_PAGE_LSN</code> 就把增量重放回数据页；如果某页早已提前刷过盘（<code>FIL_PAGE_LSN >= redo LSN</code>），直接跳过保证幂等。</p>
+<p>本地 <code>mysql:8.4.13</code> 默认开启了最安全的“双 1”落盘配置：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>innodb_flush_log_at_trx_commit = 1           -- 每次 COMMIT 都 write + fsync redo</span></span>
+<span class="line"><span>sync_binlog                    = 1           -- 每次 COMMIT 都 fsync binlog</span></span>
+<span class="line"><span>innodb_redo_log_capacity       = 104857600   -- 100 MiB 循环写</span></span></code></pre>
+<p>如果为了追求写性能把 <code>innodb_flush_log_at_trx_commit</code> 改为 <code>2</code>，提交时只写到操作系统缓存、每秒 <code>fsync</code> 一次，机器断电最多丢 1 秒数据；改为 <code>0</code> 则留在内存缓冲每秒刷一次，连 MySQL 进程崩溃都可能丢 1 秒。</p>
+<h3 id="刷盘写到一半断电doublewrite-buffer">刷盘写到一半断电：Doublewrite Buffer</h3>
+<p>把目光落到磁盘物理粒度上，还会撞上另一个容易被忽略的故障：</p>
+<ul>
+<li>InnoDB 一个数据页大小是 <strong>16 KB</strong>；</li>
+<li>操作系统文件系统页大小是 <strong>4 KB</strong>（写一页数据要分 4 次落盘）；</li>
+<li>物理磁盘最小原子扇区是 <strong>512 B</strong>。</li>
+</ul>
+<p>当后台线程把 16 KB 脏页覆盖写回 <code>.ibd</code> 原位置，刚写完前 <strong>4 KB</strong> 突然断电，磁盘上就会留下一张“前 4 KB 是新数据、后 12 KB 是旧数据”的<strong>撕裂页（Partial Page Write）</strong>，整页校验和损坏。这时连 <strong><code>redo log</code> 也救不回来</strong>——因为 <code>redo</code> 记的是增量补丁，往一张已经写烂的底页上打补丁，结果依然是烂的。</p>
+<p>InnoDB 的解法是 <strong>Doublewrite Buffer（双写缓冲）</strong>：后台刷脏页前，先把 16 KB 脏页批量<strong>顺序写入</strong>磁盘专用文件 <code>#ib_16384_0.dblwr</code> 并 <code>fsync</code> 留底，再去随机覆盖 <code>.ibd</code> 原位。</p>
+<ul>
+<li>如果写 <code>.dblwr</code> 时断电，<code>.ibd</code> 原页根本没动过，重启照常拿完好原页加 <code>redo</code> 重放。</li>
+<li>如果覆写 <code>.ibd</code> 写烂了，重启验出页校验和损坏，直接从 <code>.dblwr</code> 拷回完好的 16 KB 副本盖上去，再重放后续 <code>redo log</code>，数据页就能完整复原。</li>
+</ul>
+<p>至于 <code>redo log</code> 本身为什么不需要双写缓冲，是因为它在物理上切成了 <strong>512 B 的 <code>log block</code></strong>，刚好对齐磁盘最小原子扇区，不会出现写一半撕裂。</p>
+<h2 id="回滚与同页并发为什么-undo-log-也要写-redo-log">回滚与同页并发：为什么 <code>undo log</code> 也要写 <code>redo log</code></h2>
+<p>持久性闭环之后，再看原子性。下单事务第一步把余额从 <code>1000</code> 改成 <code>900</code>，第二步更新订单状态时报错触发了 <code>ROLLBACK</code>，余额必须精确恢复成 <code>1000</code>。</p>
+<p>InnoDB 在修改每一行数据之前，都会先在 <strong>Undo 表空间（同样是 16 KB 数据页）</strong> 里记一条逻辑反向账：<code>INSERT</code> 记主键用于删除，<code>DELETE</code> 记整行用于插回，<code>UPDATE</code> 记改前的旧值 <code>1000</code> 用于回写。</p>
+<p>这里有一个很反直觉的问题：既然宕机后内存里的活跃事务全没了，为什么修改 Undo 页时也必须先写 <code>redo log</code> 做持久化？</p>
+<p>设想同一张 16 KB 数据页里有行 A 和行 B。事务 1 改了行 A（尚未提交），紧接着事务 2 改了行 B 并立刻 <code>COMMIT</code>。由于 <code>redo log buffer</code> 是全局事务顺序混写的，事务 2 提交刷盘时，会把排在前面的<strong>事务 1 未提交的改动连带刷进磁盘 <code>#ib_redo*</code></strong>。如果此时突然断电，重启重放 <code>redo</code> 就会把行 A 恢复成未提交的脏值——如果没有把事务 1 的 <code>undo log</code> 一并持久化下来，重启后就再也无法把行 A 回滚回 <code>1000</code> 了。</p>
+<h2 id="主从同步的裂缝binlog-与两阶段提交">主从同步的裂缝：<code>binlog</code> 与两阶段提交</h2>
+<p>单机崩溃恢复已经完整，但真实生产还有主从复制。直接查看本地 <code>mysql:8.4.13</code> 容器的 <code>/var/lib/mysql/</code> 目录，磁盘上实际同时存在这 5 类文件：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>/var/lib/mysql/</span></span>
+<span class="line"><span>├── #innodb_redo/#ib_redo*       (总计 100 MiB) -- InnoDB redo log，管本机崩溃恢复</span></span>
+<span class="line"><span>├── undo_001, undo_002           (各 16 MiB)    -- InnoDB undo 表空间，管回滚与 MVCC</span></span>
+<span class="line"><span>├── #ib_16384_0.dblwr, _1.dblwr  (4M / 12M)    -- InnoDB 双写文件，防 16KB 撕裂页</span></span>
+<span class="line"><span>├── crm/*.ibd                                  -- 业务表聚簇与二级索引数据页</span></span>
+<span class="line"><span>└── binlog.000004                              -- Server 层 binlog，管主从复制与归档</span></span></code></pre>
+<p>一笔事务提交时，既要落 InnoDB 的 <code>redo log</code>（决定主库重启后的数据），又要落 Server 层的 <code>binlog</code>（决定从库同步到的数据）。两份文件互相独立，无论谁先谁后，卡在中间断电都会主从分裂：</p>
+<ul>
+<li>先写完 <code>redo</code> 再写 <code>binlog</code>，写完 <code>redo</code> 断电 → 主库恢复成 <code>900</code>，从库收不到还是 <code>1000</code>。</li>
+<li>先写完 <code>binlog</code> 再写 <code>redo</code>，写完 <code>binlog</code> 断电 → 主库没 <code>redo</code> 仍是 <code>1000</code>，从库同步成 <code>900</code>。</li>
+</ul>
+<p>为了缝合这条裂缝，MySQL 在内部采用了 <strong>XA 两阶段提交（2PC）</strong>：把 <code>redo</code> 拆成 <code>Prepare</code> 和 <code>Commit</code> 两步，把 <code>binlog</code> 夹在正中间，并用同一个事务编号 <strong><code>XID</code></strong> 关联起来。</p>
+<ol>
+<li><strong>执行阶段（内存）</strong>：写 Undo 页（状态 <code>TRX_UNDO_ACTIVE</code>）并记 redo；改 Buffer Pool 脏页并记 redo；写 <code>binlog cache</code>。</li>
+<li><strong><code>Prepare</code> 阶段（第 1 次 <code>fsync</code>）</strong>：<code>innobase_xa_prepare</code> 在事务 Undo 链表首页写入 <code>XID</code>，把状态改为 <strong><code>TRX_UNDO_PREPARED</code></strong>，并将目前所有 <code>redo log</code>（数据页改动 + Undo 状态与 <code>XID</code>）强制刷盘。</li>
+<li><strong>写 <code>binlog</code> 阶段（第 2 次 <code>fsync</code>）</strong>：Server 层将带同一 <code>XID</code> 的 <code>XID_EVENT</code> 刷盘写入 <code>binlog</code>。</li>
+<li><strong><code>Commit</code> 阶段</strong>：<code>innobase_commit</code> 把 Undo 状态更新为已提交（可复用标 <code>TRX_UNDO_CACHED</code>，<code>INSERT</code> 标 <code>TRX_UNDO_TO_FREE</code>，<code>UPDATE/DELETE</code> 标 <code>TRX_UNDO_TO_PURGE</code> 挂入 History 链表），释放行锁返回 <code>COMMIT OK</code>。</li>
+</ol>
+<p>重启恢复时，InnoDB 先重放 <code>redo</code> 恢复数据页与 Undo 页头，再扫描所有处于 <code>TRX_UNDO_PREPARED</code> 状态的事务，拿着它的 <code>XID</code> 去查最后一个 <code>binlog</code> 文件：<strong>找得到 <code>XID_EVENT</code> 就补提交（主从均为 <code>900</code>），找不到就按 Undo 回滚（主从均为 <code>1000</code>）</strong>。<code>binlog</code> 落盘由此成了唯一的裁决点。</p>
+<h2 id="不想被写阻塞的普通查询mvcc-与-readview">不想被写阻塞的普通查询：MVCC 与 <code>ReadView</code></h2>
+<p>单笔事务的落盘与恢复理顺后，把并发读加进来。假设事务 B 正在把 <code>id = 1</code> 的余额从 <code>1000</code> 改成 <code>1100</code> 且尚未提交，此时事务 A 发起普通 <code>SELECT balance FROM accounts WHERE id = 1</code>。如果让 A 等 B 放锁，读吞吐会骤降；如果让 A 直接读内存页里的 <code>1100</code>，万一 B 回滚就会发生<strong>脏读</strong>。</p>
+<p>InnoDB 的解法非常巧妙：<strong>直接复用刚才留下的 <code>undo log</code></strong>。每行记录尾部隐藏了两个字段——最后修改该行的事务 ID <strong><code>trx_id</code></strong>，以及指向 <code>undo</code> 表空间里上一版旧值的 <strong><code>roll_pointer</code></strong>。多次修改顺着指针串成一条历史版本链：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>数据页最新行:  balance=1200, trx_id=102, roll_pointer ──┐</span></span>
+<span class="line"><span>                                                        ▼</span></span>
+<span class="line"><span>Undo 旧版本 1: balance=1100, trx_id=101, roll_pointer ──┐</span></span>
+<span class="line"><span>                                                        ▼</span></span>
+<span class="line"><span>Undo 旧版本 2: balance=1000, trx_id=80,  roll_pointer = NULL</span></span></code></pre>
+<p>执行普通 <code>SELECT</code>（快照读）时，InnoDB 不加任何锁，也不拷贝任何表数据，只从全局内存事务管理器里微秒级拷贝一张几十到几百字节的 <strong><code>ReadView</code></strong>（时间刻度尺）：</p>
+<ul>
+<li><strong><code>m_ids</code></strong>：拍照瞬间场上所有活跃未提交写事务的 ID 列表（例如 <code>[101, 105]</code>）；</li>
+<li><strong><code>min_trx_id</code></strong>：<code>m_ids</code> 中的最小值（<code>101</code>）；</li>
+<li><strong><code>max_trx_id</code></strong>：系统下一个待分配的事务 ID（<code>108</code>）；</li>
+<li><strong><code>creator_trx_id</code></strong>：当前事务自己的 ID（纯只读事务为 <code>0</code>）。</li>
+</ul>
+<p>顺着 <code>roll_pointer</code> 遍历版本链时，判断某版数据可不可见，<strong>不能简单比 <code>trx_id &#x3C;= 自己ID</code></strong>——纯读事务 ID 为 <code>0</code>，且比自己早开启但尚未提交的事务虽然 ID 更小，也绝不能读取。真实规则是拿每版的 <code>trx_id</code> 去量 <code>ReadView</code>：</p>
+<ol>
+<li>等于 <code>creator_trx_id</code>（自己改的），可见；</li>
+<li>小于 <code>min_trx_id</code>（拍照前早已提交），可见；</li>
+<li>大于等于 <code>max_trx_id</code>（拍照后才新开的事务），跳过；</li>
+<li>落在 <code>[min_trx_id, max_trx_id)</code> 之间：在 <code>m_ids</code> 里说明拍照时未提交（跳过），不在 <code>m_ids</code> 里说明已提交（可见）。</li>
+</ol>
+<p><strong>RC 与 RR 两种隔离级别的底层算法完全相同，唯一差别只是拍几次 <code>ReadView</code></strong>：</p>
+<ul>
+<li><strong>RC（读已提交）</strong>：每次执行 <code>SELECT</code> 都重新拍一张新 <code>ReadView</code>，因此没有脏读，但别人一提交，下次查询立刻可见（允许不可重复读）。</li>
+<li><strong>RR（可重复读，默认）</strong>：只在事务第 1 次 <code>SELECT</code> 时拍一张<strong>整库全局</strong> <code>ReadView</code> 并全程复用。哪怕事务 A 先查 <code>T1</code> 表，中间事务 B 改完 <code>T2</code> 表并提交，事务 A 后来第一次查 <code>T2</code> 表依然复用那张旧尺子，读回旧值（这也是 <code>mysqldump --single-transaction</code> 实现跨表一致备份的原理）。</li>
+</ul>
+<p>不过，轻量化的 <code>ReadView</code> 也有运维代价：只要有一个长事务攥着旧 <code>ReadView</code> 一直不提交，后台 <strong><code>purge</code></strong> 线程就不敢清理该 <code>min_trx_id</code> 之后全库新产生的 <code>UPDATE / DELETE</code> 的 <code>undo log</code>。版本链越拉越长，既撑爆磁盘，又把后续查询的回溯成本拖高。</p>
+<h2 id="快照读挡不住的并发写更新丢失与-innodb-锁">快照读挡不住的并发写：更新丢失与 InnoDB 锁</h2>
+<p>MVCC 让普通读彻底无锁，但业务一旦落到“先读再改”或并发写上，光靠快照读马上会撞上两个现实问题。</p>
+<h3 id="1-rr-下依然发生的更新丢失">1. RR 下依然发生的更新丢失</h3>
+<p>如果业务代码写成“先普通 <code>SELECT</code> 读出余额 → Go 内存里减 <code>100</code> → <code>UPDATE SET balance = 新值</code>”，哪怕开在默认 RR 隔离级别下，并发协程依然会拿到同一份旧快照各自计算，后提交的直接把先提交的扣款覆盖掉。</p>
+<p>在仓库 <code>examples/go/mysql/tx-locks/main.go</code> 中，对初始余额 <code>1000</code> 并发起 10 个扣 <code>100</code> 的协程，并对比 <strong>悲观锁（<code>SELECT ... FOR UPDATE</code>）</strong> 与 <strong>原子条件更新（检查 <code>RowsAffected</code>）</strong> 两种修复：</p>
+<pre class="astro-code astro-code-themes min-light night-owl mt-8" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="go"><code><span class="line"><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">// 不先查后算，直接单句原子条件更新并检查受影响行数</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">res</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> db</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">ExecContext</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ctx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">	`</span><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">UPDATE tx_accounts SET balance = balance - 100 WHERE id = 1 AND balance >= 100</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">`</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span></code><span class="absolute py-1 text-foreground text-xs font-medium leading-4 pl-4 pr-2 before:inline-block before:size-1 before:bg-green-500 before:rounded-full before:absolute before:top-[45%] before:left-2 left-2 top-(--file-name-offset) border rounded-md bg-background">examples/go/mysql/tx-locks/main.go</span></pre>
+<p>本机实跑结果：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span># cd examples/go &#x26;&#x26; go run ./mysql/tx-locks</span></span>
+<span class="line"><span>=== 2) 复现更新丢失 (RR 下先 SELECT 再内存计算 UPDATE) ===</span></span>
+<span class="line"><span>  初始 1000，10 次各扣 100，预期余额=0，实际余额=900 (发生了更新丢失!)</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 3) 修复 A：悲观锁 (SELECT ... FOR UPDATE) ===</span></span>
+<span class="line"><span>  初始 1000，15 协程抢扣 100 -> 成功=10, 余额不足拒绝=5, 最终余额=0</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 4) 修复 B：原子条件更新 (WHERE id = 1 AND balance >= 100) ===</span></span>
+<span class="line"><span>  初始 1000，15 协程抢扣 100 -> 成功=10, 余额不足拒绝=5, 最终余额=0</span></span></code></pre>
+<h3 id="2-加了行锁却挡不住新插入间隙锁与临键锁">2. 加了行锁却挡不住新插入：间隙锁与临键锁</h3>
+<p>写操作（<code>UPDATE</code>、<code>DELETE</code>、<code>SELECT ... FOR UPDATE</code>）走的是<strong>当前读</strong>——读最新已提交数据并加锁。但假设 <code>orders_demo</code> 表里只有主键 <code>1, 5, 10, 15</code>，事务 A 执行 <code>SELECT * FROM orders_demo WHERE id > 5 FOR UPDATE</code> 时，如果只给已存在的 <code>10</code> 和 <code>15</code> 加行锁，事务 B 往 <code>5</code> 和 <code>10</code> 之间的空位插入 <code>id = 8</code> 依然畅通无阻，事务 A 再查就会凭空多出一行（<strong>幻读</strong>）。</p>
+<p>InnoDB 在 RR 下的解法是：<strong>不只锁记录本身，把记录之间的空隙也锁上</strong>。默认加锁基本单位叫 <strong>临键锁（Next-Key Lock，左开右闭区间 = 行锁 + 左侧间隙锁）</strong>；而因为 B+Tree 里不存在独立的“空隙对象”，纯间隙锁只能挂在空隙右边紧挨着的第一条真实记录身上。</p>
+<p>在 <code>mysql:8.4.13</code>（RR 级别）建立 4 行测试表 <code>orders_demo(id PK, user_id 普通索引, amount 无索引)</code>，直接查询系统表 <code>performance_schema.data_locks</code>，可以清楚看到 4 种条件下的真实锁记录：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>-- 1) 主键等值命中：WHERE id = 10 FOR UPDATE</span></span>
+<span class="line"><span>PRIMARY  | RECORD | X,REC_NOT_GAP | 10       -- 退化成纯行锁，不锁任何间隙</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 2) 主键等值不存在：WHERE id = 8 FOR UPDATE（落在 5 和 10 之间）</span></span>
+<span class="line"><span>PRIMARY  | RECORD | X,GAP         | 10       -- 挂在右边界 10 上，锁开区间 (5, 10)，不锁 5 和 10 本身</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 3) 普通索引命中：WHERE user_id = 20 FOR UPDATE</span></span>
+<span class="line"><span>idx_user | RECORD | X             | 20, 5    -- 临键锁</span></span>
+<span class="line"><span>idx_user | RECORD | X             | 20, 10   -- 临键锁</span></span>
+<span class="line"><span>idx_user | RECORD | X,GAP         | 30, 15   -- 右侧间隙锁，防止再插新的 user_id=20</span></span>
+<span class="line"><span>PRIMARY  | RECORD | X,REC_NOT_GAP | 5, 10    -- 同时回表锁住对应聚簇索引主键</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 4) 无索引列：WHERE amount = 200 FOR UPDATE</span></span>
+<span class="line"><span>PRIMARY  | RECORD | X             | 1, 5, 10, 15, supremum pseudo-record  -- 全表行与间隙全锁死</span></span></code></pre>
+<p>顺带记住两个边界：一是加任何行锁前，引擎都会先在表头自动挂一把<strong>表级意向锁（<code>IS</code> / <code>IX</code>）</strong>，让后续表锁请求一眼判冲突而不用逐行扫描，<code>IS</code>/<code>IX</code> 之间互相兼容，绝不会阻塞别的行锁；二是 RR 下依然不是 100% 杜绝幻读——如果先执行普通快照读、中途被别人插入 <code>id = 8</code> 并提交、自己再执行 <code>UPDATE ... WHERE id > 5</code> 把 <code>id = 8</code> 的 <code>trx_id</code> 改成自己，之后再快照读就会把这条幻行读出来。</p>
+<h2 id="间隙锁的反噬三条普通-insert-引发的死锁">间隙锁的反噬：三条普通 <code>INSERT</code> 引发的死锁</h2>
+<p>间隙锁挡住了幻读，却带来了明显的副作用：<strong>锁范围扩大，且并发下极易死锁</strong>。</p>
+<p>除了最直观的交叉持锁死锁（<code>txA</code> 锁 <code>1 → 2</code>，<code>txB</code> 锁 <code>2 → 1</code>，在 <code>tx-locks/main.go</code> 中实测会立即抛出 <code>Error 1213: Deadlock found</code>），RR 下更隐蔽的一类死锁甚至不需要任何 <code>FOR UPDATE</code>——<strong>3 条完全普通的 <code>INSERT</code> 语句撞上唯一键冲突也能死锁</strong>。</p>
+<p>原因在于：<strong>间隙锁之间互相兼容</strong>，但真正往间隙里插入数据时申请的<strong>插入意向锁</strong>会被别人的间隙锁阻塞。</p>
+<p>在 <code>mysql:8.4.13</code> 建立唯一索引表 <code>uk_orders(biz_no UNIQUE)</code>（已有 <code>'a'</code> 与 <code>'z'</code>），同时开 3 个事务执行 <code>INSERT INTO uk_orders(biz_no) VALUES ('m')</code>：</p>
+<ol>
+<li>事务 A 先插 <code>'m'</code> 成功，暂不提交；</li>
+<li>事务 B 与事务 C 相继插 <code>'m'</code> 撞上唯一键冲突，为了防止 A 万一回滚时被第四者插队破坏唯一校验，两人在等待期间各自拿到了挂在 <code>'z'</code> 上的 <strong>Gap S 锁</strong>；</li>
+<li>事务 A 执行 <code>ROLLBACK</code> 撤掉 <code>'m'</code>，B 和 C 醒来继续插 <code>'m'</code> 同时申请<strong>插入意向锁</strong>——B 被 C 的 Gap S 锁挡住，C 被 B 的 Gap S 锁挡住，等待图（wait-for graph）瞬间探出环路并回滚一方。</li>
+</ol>
+<p>抓取 <code>SHOW ENGINE INNODB STATUS</code> 现场日志，整个死锁环路写得一清二楚：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>*** (1) TRANSACTION 3299: INSERT INTO uk_orders (biz_no) VALUES ('m')</span></span>
+<span class="line"><span>HOLDS THE LOCK(S):</span></span>
+<span class="line"><span>  index uk_biz ... lock mode S locks gap before rec   (hex 7a = 'z')</span></span>
+<span class="line"><span>WAITING FOR THIS LOCK TO BE GRANTED:</span></span>
+<span class="line"><span>  index uk_biz ... lock_mode X locks gap before rec insert intention waiting</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>*** (2) TRANSACTION 3300: INSERT INTO uk_orders (biz_no) VALUES ('m')</span></span>
+<span class="line"><span>HOLDS THE LOCK(S):</span></span>
+<span class="line"><span>  index uk_biz ... lock mode S locks gap before rec</span></span>
+<span class="line"><span>WAITING FOR THIS LOCK TO BE GRANTED:</span></span>
+<span class="line"><span>  index uk_biz ... lock_mode X locks gap before rec insert intention waiting</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>*** WE ROLL BACK TRANSACTION (2)</span></span></code></pre>
+<h2 id="回看-rc-与-rr-的工程取舍">回看 RC 与 RR 的工程取舍</h2>
+<p>走到这里，很多线上规范的来龙去脉就全部连上了。</p>
+<p>早期 MySQL 的 <code>binlog_format</code> 默认是 <code>STATEMENT</code>（记录 SQL 原文），在 RC（无间隙锁）下如果一个范围 <code>UPDATE</code> 还没提交，另一个并发 <code>INSERT</code> 先提交写进 <code>binlog</code>，从库按顺序回放就会把新插入的行也一并改掉，造成主从数据分裂。InnoDB 当年把默认隔离级别定在 <strong>RR + 间隙锁</strong>，很大程度上就是为了兜住这个历史问题。</p>
+<p>到了 MySQL 8.x，<code>binlog_format</code> 默认已经变成了 <strong><code>ROW</code></strong>（记录每一行变更明细），主从不一致的隐患从根上消除了。因此现在很多高并发业务会显式把隔离级别切到 <strong>RC（读已提交）</strong>：既<strong>不会产生脏读</strong>，又直接关掉了常规间隙锁，死锁和插入阻塞大幅减少。如果业务仍在默认 RR 下运行，把范围 <code>UPDATE</code> 改成“先快照读拿主键 ID，再用主键等值 <code>IN</code> 配合原状态/版本号做原子条件更新”，并避免用 <code>FOR UPDATE</code> 去探查不存在的行再 <code>INSERT</code>，同样能避开绝大部分锁坑。</p> </article> <hr class="my-8 border-dashed">  <div id="btt-btn-container" class="fixed inset-e-4 bottom-8 z-50 md:sticky md:inset-e-auto md:float-end md:me-1 translate-y-14 opacity-0 transition duration-500"> <button data-button="back-to-top" class="group bg-background relative px-2 py-1 size-14 rounded-full shadow-xl md:h-8 md:w-fit md:rounded-md md:shadow-none md:focus-visible:rounded-none md:bg-background/35 md:bg-clip-padding md:backdrop-blur-lg"> <span id="progress-indicator" class="absolute inset-0 -z-10 block size-14 scale-110 rounded-full bg-transparent md:hidden md:h-8 md:rounded-md"></span> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block rotate-90 md:hidden" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <span class="group-hover:text-accent sr-only text-sm md:not-sr-only"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 5v14M16 9l-4-4M8 9l4-4" /></svg> 回到顶部 </span> </button> </div> <script data-astro-rerun>
+  function backToTop() {
+    const rootElement = document.documentElement;
+    const btnContainer = document.querySelector("#btt-btn-container");
+    const backToTopBtn = document.querySelector("[data-button='back-to-top']");
+    const progressIndicator = document.querySelector("#progress-indicator");
+
+    if (!rootElement || !btnContainer || !backToTopBtn || !progressIndicator)
+      return;
+
+    backToTopBtn.addEventListener("click", () => {
+      document.body.scrollTop = 0;
+      document.documentElement.scrollTop = 0;
+    });
+
+    let lastVisible = null;
+    function handleScroll() {
+      const scrollTotal = rootElement.scrollHeight - rootElement.clientHeight;
+      const scrollTop = rootElement.scrollTop;
+      const scrollPercent = Math.floor((scrollTop / scrollTotal) * 100);
+
+      progressIndicator.style.setProperty(
+        "background-image",
+        `conic-gradient(var(--accent), var(--accent) ${scrollPercent}%, transparent ${scrollPercent}%)`
+      );
+
+      const isVisible = scrollTop / scrollTotal > 0.3;
+
+      if (isVisible !== lastVisible) {
+        btnContainer.classList.toggle("opacity-100", isVisible);
+        btnContainer.classList.toggle("translate-y-0", isVisible);
+        btnContainer.classList.toggle("opacity-0", !isVisible);
+        btnContainer.classList.toggle("translate-y-14", !isVisible);
+        lastVisible = isVisible;
+      }
+    }
+
+    let ticking = false;
+    document.addEventListener("scroll", () => {
+      if (!ticking) {
+        window.requestAnimationFrame(() => {
+          handleScroll();
+          ticking = false;
+        });
+        ticking = true;
+      }
+    });
+  }
+  backToTop();
+</script> <ul class="mt-4 mb-8 flex flex-wrap gap-4 sm:my-8"> <li> <a href="/tags/mysql/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-1"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> MySQL </a> </li><li> <a href="/tags/innodb/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> InnoDB </a> </li><li> <a href="/tags/事务/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-3"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 事务 </a> </li><li> <a href="/tags/锁/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-4"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 锁 </a> </li><li> <a href="/tags/mvcc/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-5"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> MVCC </a> </li><li> <a href="/tags/复习/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-6"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 复习 </a> </li> </ul>  <hr class="my-8 border-dashed"> <div data-pagefind-ignore class="my-8 grid grid-cols-1 gap-6 sm:grid-cols-2">  <a href="/posts/go/mysql-index-explain-and-pagination/" class="flex w-full justify-end gap-1 text-end hover:opacity-75 sm:col-start-2"> <div> <span>下一篇</span> <div class="text-accent/85 text-sm">从一条慢 SQL 到游标分页：重新理解 MySQL 查询与索引</div> </div> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M13 18l6-6M13 6l6 6" /></svg> </a> </div> </main> <footer class="app-layout mt-auto"> <div class="border-border flex flex-col items-center justify-between border-t py-6 sm:flex-row-reverse sm:py-4"> <div class="flex flex-wrap items-center gap-1"> <a href="https://github.com/julesChu12/blog-code" title="示例代码仓库" class="group inline-flex items-center gap-1 hover:text-accent p-2 hover:rotate-6 sm:p-1">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 scale-125 fill-transparent stroke-current stroke-2 opacity-90 group-hover:fill-transparent sm:scale-110" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" /></svg> <span class="sr-only">示例代码仓库</span>  </a> </div> <div class="my-2 flex flex-col items-center whitespace-nowrap sm:flex-row"> <span> &#169; 2026</span> <span class="hidden sm:inline">&nbsp;|&nbsp;</span> <span>保留所有权利。</span> </div> </div> </footer>   <script type="module">const c="theme",n="light",o="dark";function s(){const e=localStorage.getItem(c);return e||(window.matchMedia("(prefers-color-scheme: dark)").matches?o:n)}let t=window.__theme?.value??s();function a(){localStorage.setItem(c,t),m()}function m(){const e=document.firstElementChild;e?.setAttribute("data-theme",t),e?.classList.toggle("dark",t===o),document.querySelector("#theme-btn")?.setAttribute("aria-label",t===o?"切换至浅色":"切换至深色");const r=window.getComputedStyle(document.body).backgroundColor;document.querySelector("meta[name='theme-color']")?.setAttribute("content",r)}function d(){m(),document.querySelector("#theme-btn")?.addEventListener("click",()=>{t=t===n?o:n,a()})}d();document.addEventListener("astro:after-swap",d);document.addEventListener("astro:before-swap",e=>{const r=document.querySelector("meta[name='theme-color']")?.getAttribute("content");r&&e.newDocument.querySelector("meta[name='theme-color']")?.setAttribute("content",r)});window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",({matches:e})=>{t=e?o:n,a()});</script> </body> </html> <script data-astro-rerun>
+  function addHeadingLinks() {
+    const headings = Array.from(
+      document.querySelectorAll("h2, h3, h4, h5, h6")
+    );
+    for (const heading of headings) {
+      heading.classList.add("group");
+      const link = document.createElement("a");
+      link.className =
+        "heading-link ms-2 no-underline opacity-75 md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100";
+      link.href = "#" + heading.id;
+
+      const span = document.createElement("span");
+      span.ariaHidden = "true";
+      span.innerText = "#";
+      link.appendChild(span);
+      heading.appendChild(link);
+    }
+  }
+  addHeadingLinks();
+
+  function attachCopyButtons() {
+    const copyButtonLabel = "复制";
+    const codeBlocks = Array.from(document.querySelectorAll("pre"));
+
+    for (const codeBlock of codeBlocks) {
+      const wrapper = document.createElement("div");
+      wrapper.style.position = "relative";
+
+      const computedStyle = getComputedStyle(codeBlock);
+      const hasFileNameOffset =
+        computedStyle.getPropertyValue("--file-name-offset").trim() !== "";
+
+      const topClass = hasFileNameOffset
+        ? "top-(--file-name-offset)"
+        : "-top-3";
+
+      const copyButton = document.createElement("button");
+      copyButton.className = `copy-code absolute end-3 ${topClass} rounded bg-muted border border-muted px-2 py-1 text-xs leading-4 text-foreground font-medium`;
+      copyButton.innerHTML = copyButtonLabel;
+      codeBlock.setAttribute("tabindex", "0");
+      codeBlock.appendChild(copyButton);
+
+      codeBlock?.parentNode?.insertBefore(wrapper, codeBlock);
+      wrapper.appendChild(codeBlock);
+
+      copyButton.addEventListener("click", async () => {
+        await copyCode(codeBlock, copyButton);
+      });
+    }
+
+    async function copyCode(block, button) {
+      const code = block.querySelector("code");
+      const text = code?.innerText;
+
+      try {
+        await navigator.clipboard.writeText(text ?? "");
+        button.innerText = "已复制";
+      } catch {
+        button.innerText = "请手动复制";
+      }
+
+      setTimeout(() => {
+        button.innerText = copyButtonLabel;
+      }, 700);
+    }
+  }
+  attachCopyButtons();
+
+  /** Accessible image lightbox for article images. */
+  function initLightbox() {
+    const article = document.getElementById("article");
+    if (!article) return;
+
+    const prefersReducedMotion = () =>
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    let overlay = null;
+    let lastFocused = null;
+
+    // Defer attribute mutations so they don't push the LCP timestamp.
+    // Event listeners below use delegation and don't need the attributes to exist yet.
+    requestAnimationFrame(() => {
+      const images = Array.from(article.querySelectorAll("img"));
+      for (const image of images) {
+        if (image.closest("a")) continue;
+        image.setAttribute("role", "button");
+        image.setAttribute("tabindex", "0");
+        image.setAttribute("aria-haspopup", "dialog");
+        image.setAttribute(
+          "aria-label",
+          image.alt ? `放大图片：${image.alt}` : "放大图片"
+        );
+      }
+    });
+
+    function open(src, alt, trigger) {
+      if (overlay) return;
+      lastFocused = trigger ?? document.activeElement;
+
+      overlay = document.createElement("div");
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-label", alt ? `图片预览：${alt}` : "图片预览");
+      overlay.className =
+        "fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70 backdrop-blur-sm opacity-0 transition-opacity duration-200 motion-reduce:transition-none";
+
+      const closeButton = document.createElement("button");
+      closeButton.type = "button";
+      closeButton.setAttribute("aria-label", "关闭图片预览");
+      closeButton.className =
+        "absolute end-4 top-4 rounded p-2 text-3xl leading-none text-white";
+      closeButton.innerHTML = "&#10005;";
+      closeButton.addEventListener("click", close);
+
+      const image = document.createElement("img");
+      image.src = src;
+      image.alt = "";
+      image.className =
+        "max-h-[90dvh] max-w-[90dvw] cursor-default object-contain";
+
+      overlay.append(closeButton, image);
+      overlay.addEventListener("click", e => {
+        if (e.target === overlay && currentScale <= 1) close();
+      });
+
+      let currentScale = 1;
+      let translateX = 0;
+      let translateY = 0;
+      let initialDist = 0;
+      let initialScale = 1;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panStartTranslateX = 0;
+      let panStartTranslateY = 0;
+      let lastTapTime = 0;
+
+      function applyTransform() {
+        image.style.transform = `scale(${currentScale}) translate(${translateX}px, ${translateY}px)`;
+      }
+
+      function resetTransform() {
+        currentScale = 1;
+        translateX = 0;
+        translateY = 0;
+        image.style.transform = "";
+      }
+
+      overlay.addEventListener(
+        "touchstart",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            initialDist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            initialScale = currentScale;
+          } else if (t.length === 1) {
+            const now = Date.now();
+            if (now - lastTapTime < 300) {
+              e.preventDefault();
+              if (currentScale > 1) {
+                resetTransform();
+              } else {
+                currentScale = 2;
+                translateX = 0;
+                translateY = 0;
+                applyTransform();
+              }
+              lastTapTime = 0;
+              panStartX = t[0].clientX;
+              panStartY = t[0].clientY;
+              panStartTranslateX = translateX;
+              panStartTranslateY = translateY;
+            } else {
+              lastTapTime = now;
+              if (currentScale > 1) {
+                panStartX = t[0].clientX;
+                panStartY = t[0].clientY;
+                panStartTranslateX = translateX;
+                panStartTranslateY = translateY;
+              }
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener(
+        "touchmove",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            e.preventDefault();
+            const dist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            currentScale = Math.min(
+              4,
+              Math.max(1, initialScale * (dist / initialDist))
+            );
+            applyTransform();
+          } else if (t.length === 1) {
+            if (currentScale > 1) {
+              e.preventDefault();
+              translateX =
+                panStartTranslateX + (t[0].clientX - panStartX) / currentScale;
+              translateY =
+                panStartTranslateY + (t[0].clientY - panStartY) / currentScale;
+              const maxX = Math.max(
+                0,
+                (image.clientWidth - overlay.clientWidth / currentScale) / 2
+              );
+              const maxY = Math.max(
+                0,
+                (image.clientHeight - overlay.clientHeight / currentScale) / 2
+              );
+              translateX = Math.min(maxX, Math.max(-maxX, translateX));
+              translateY = Math.min(maxY, Math.max(-maxY, translateY));
+              applyTransform();
+            } else {
+              e.preventDefault();
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener("touchend", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      overlay.addEventListener("touchcancel", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      document.body.appendChild(overlay);
+      document.body.style.overflow = "hidden";
+      document.addEventListener("keydown", onKeyDown);
+      window.__closeLightbox = close;
+
+      requestAnimationFrame(() => overlay?.classList.add("opacity-100"));
+      closeButton.focus();
+    }
+
+    function close() {
+      if (!overlay) return;
+      const el = overlay;
+      overlay = null;
+      window.__closeLightbox = null;
+
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = "";
+      lastFocused?.focus();
+      lastFocused = null;
+
+      if (prefersReducedMotion()) {
+        el.remove();
+        return;
+      }
+      const remove = () => el.remove();
+      el.addEventListener("transitionend", remove, { once: true });
+      setTimeout(remove, 250); // fallback in case transitionend never fires
+      el.classList.remove("opacity-100");
+    }
+
+    function onKeyDown(e) {
+      if (e.key === "Escape") {
+        close();
+      } else if (e.key === "Tab") {
+        trapFocus(e);
+      }
+    }
+
+    // Keep keyboard focus inside the open dialog.
+    function trapFocus(e) {
+      if (!overlay) return;
+      const focusables = overlay.querySelectorAll(
+        'a[href], button, [tabindex]:not([tabindex="-1"])'
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+
+    function triggerFromEvent(e) {
+      const image = e.target.closest("img");
+      if (!image || !article.contains(image) || image.closest("a")) return null;
+      return image;
+    }
+
+    function activate(image) {
+      open(image.currentSrc || image.src, image.alt, image);
+    }
+
+    article.addEventListener("click", e => {
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+
+    article.addEventListener("keydown", e => {
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+  }
+  initLightbox();
+
+  if (!window.__lightboxSwapBound) {
+    window.__lightboxSwapBound = true;
+    document.addEventListener("astro:before-swap", () =>
+      window.__closeLightbox?.()
+    );
+  }
+
+  document.addEventListener("astro:after-swap", () =>
+    window.scrollTo({ left: 0, top: 0, behavior: "instant" })
+  );
+</script>

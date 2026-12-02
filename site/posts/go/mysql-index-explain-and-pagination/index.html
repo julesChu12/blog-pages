@@ -1,0 +1,807 @@
+<!DOCTYPE html><html dir="ltr" lang="zh-CN" class="overflow-y-scroll scroll-smooth"> <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="canonical" href="https://blog.yunmengspace.com/posts/go/mysql-index-explain-and-pagination/"><meta name="generator" content="Astro v6.4.2"><!-- Primary meta --><title>从一条慢 SQL 到游标分页：重新理解 MySQL 查询与索引 | 开发与阅读</title><meta name="title" content="从一条慢 SQL 到游标分页：重新理解 MySQL 查询与索引 | 开发与阅读"><meta name="description" content="围绕千万级订单/线索列表的慢查询场景，结合 MySQL 8.4.13 实测与 Go 游标分页示例，梳理聚簇与二级索引回表、最左前缀与排序消除、优化器成本与 EXPLAIN 排障、深分页以及高精度 COUNT 的工程取舍。"><meta name="author" content="博主"><link rel="sitemap" href="/sitemap-index.xml"><!-- Open Graph --><meta property="og:type" content="website"><meta property="og:site_name" content="开发与阅读"><meta property="og:title" content="从一条慢 SQL 到游标分页：重新理解 MySQL 查询与索引 | 开发与阅读"><meta property="og:description" content="围绕千万级订单/线索列表的慢查询场景，结合 MySQL 8.4.13 实测与 Go 游标分页示例，梳理聚簇与二级索引回表、最左前缀与排序消除、优化器成本与 EXPLAIN 排障、深分页以及高精度 COUNT 的工程取舍。"><meta property="og:url" content="https://blog.yunmengspace.com/posts/go/mysql-index-explain-and-pagination/"><meta property="og:image" content="https://blog.yunmengspace.com/og.png"><!-- Twitter / X --><meta property="twitter:card" content="summary_large_image"><meta property="twitter:url" content="https://blog.yunmengspace.com/posts/go/mysql-index-explain-and-pagination/"><meta property="twitter:title" content="从一条慢 SQL 到游标分页：重新理解 MySQL 查询与索引 | 开发与阅读"><meta property="twitter:description" content="围绕千万级订单/线索列表的慢查询场景，结合 MySQL 8.4.13 实测与 Go 游标分页示例，梳理聚簇与二级索引回表、最左前缀与排序消除、优化器成本与 EXPLAIN 排障、深分页以及高精度 COUNT 的工程取舍。"><meta property="twitter:image" content="https://blog.yunmengspace.com/og.png"><!-- RSS autodiscovery --><link rel="alternate" type="application/rss+xml" title="开发与阅读" href="https://blog.yunmengspace.com/rss.xml"><!-- Filled at runtime by theme.ts to match the current background colour --><meta name="theme-color" content=""><!-- Extra head content injected by child layouts (e.g. JSON-LD, article meta) -->  <meta property="og:type" content="article"> <meta property="article:published_time" content="2026-11-30T10:10:00.000Z"><script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"从一条慢 SQL 到游标分页：重新理解 MySQL 查询与索引 | 开发与阅读","datePublished":"2026-11-30T10:10:00.000Z","author":[{"@type":"Person","name":"博主"}]}</script> <!--
+      Inline FOUC-prevention script: sets data-theme on <html> before
+      the browser paints. Runs synchronously, no defer/async.
+    --><script>
+      (function () {
+        const stored = localStorage.getItem("theme");
+        const prefersDark = window.matchMedia(
+          "(prefers-color-scheme: dark)"
+        ).matches;
+        const theme = stored ?? (prefersDark ? "dark" : "light");
+        const root = document.firstElementChild;
+        root?.setAttribute("data-theme", theme);
+        root?.classList.toggle("dark", theme === "dark");
+        // Expose value so theme.ts can skip re-detection.
+        window.__theme = { value: theme };
+      })();
+    </script><meta name="astro-view-transitions-enabled" content="true"><meta name="astro-view-transitions-fallback" content="animate"><script type="module" src="/_astro/ClientRouter.astro_astro_type_script_index_0_lang.CAqDO0tx.js"></script><link rel="stylesheet" href="/_astro/Footer.Dp5e_wdb.css">
+<style>@keyframes astroFadeInOut{0%{opacity:1}to{opacity:0}}@keyframes astroFadeIn{0%{opacity:0;mix-blend-mode:plus-lighter}to{opacity:1;mix-blend-mode:plus-lighter}}@keyframes astroFadeOut{0%{opacity:1;mix-blend-mode:plus-lighter}to{opacity:0;mix-blend-mode:plus-lighter}}@keyframes astroSlideFromRight{0%{transform:translate(100%)}}@keyframes astroSlideFromLeft{0%{transform:translate(-100%)}}@keyframes astroSlideToRight{to{transform:translate(100%)}}@keyframes astroSlideToLeft{to{transform:translate(-100%)}}@media(prefers-reduced-motion){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}[data-astro-transition-scope]{animation:none!important}}
+</style><style>[data-astro-transition-scope="astro-36ssibgs-1"] { view-transition-name: mysql; }@layer astro { ::view-transition-old(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-2"] { view-transition-name: \7D22\5F15; }@layer astro { ::view-transition-old(\7D22\5F15) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\7D22\5F15) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\7D22\5F15) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\7D22\5F15) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-3"] { view-transition-name: explain; }@layer astro { ::view-transition-old(explain) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(explain) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(explain) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(explain) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-4"] { view-transition-name: \6DF1\5206\9875; }@layer astro { ::view-transition-old(\6DF1\5206\9875) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\6DF1\5206\9875) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\6DF1\5206\9875) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\6DF1\5206\9875) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-5"] { view-transition-name: go; }@layer astro { ::view-transition-old(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-6"] { view-transition-name: \590D\4E60; }@layer astro { ::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style></head> <body class="bg-background font-app text-foreground selection:bg-accent/75 selection:text-accent-foreground flex min-h-svh flex-col">    <a id="skip-to-content" href="#main-content" class="bg-background text-accent absolute inset-s-16 -top-full z-50 px-3 py-2 backdrop-blur-lg transition-all focus:top-4"> 跳转到正文 </a> <header class="app-layout flex flex-col items-center justify-between sm:flex-row"> <div class="border-border bg-background relative flex w-full items-baseline justify-between border-b py-4 sm:items-center sm:py-6"> <a href="/" class="absolute py-1 text-xl leading-8 font-semibold whitespace-nowrap sm:static sm:my-auto sm:text-2xl sm:leading-none"> 开发与阅读 </a> <nav id="nav-menu" class="flex w-full flex-col items-center sm:ms-2 sm:flex-row sm:justify-end sm:space-x-4 sm:py-0"> <button id="menu-btn" class="focus-outline self-end p-2 sm:hidden" aria-label="打开菜单" aria-expanded="false" aria-controls="menu-items" data-label-open="打开菜单" data-label-close="关闭菜单"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden" viewBox="0 0 24 24" id="close-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M18 6 6 18M6 6l12 12" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="icon icon-tabler icons-tabler-outline icon-tabler-menu-deep" viewBox="0 0 24 24" id="menu-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 6h16M7 12h13M10 18h10" /></svg> </button> <ul id="menu-items" class="[&>li>a]:hover:text-accent mt-4 hidden w-44 grid-cols-2 place-content-center gap-2 sm:mt-0 sm:flex sm:w-auto sm:gap-x-5 sm:gap-y-0 sm:[&>li]:h-8 [&>li>a]:block [&>li>a]:px-4 [&>li>a]:py-3 [&>li>a]:text-center [&>li>a]:font-medium sm:[&>li>a]:px-2 sm:[&>li>a]:py-1"> <li class="col-span-2"> <a href="/posts/" class="active-nav"> 文章 </a> </li> <li class="col-span-2"> <a href="/categories/">
+栏目
+</a> </li> <li class="col-span-2"> <a href="/about/"> 关于 </a> </li> <li class="col-span-2"> <a href="/archives/" title="归档" aria-label="归档" class="group inline-flex items-center gap-1 hover:text-accent focus-outline flex size-full justify-center p-3 sm:relative sm:size-8 sm:p-0">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden sm:absolute sm:top-1/2 sm:left-1/2 sm:block sm:size-6 sm:-translate-x-1/2 sm:-translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v0a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4" /></svg> <span class="sm:sr-only">归档</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <a href="/search/" title="搜索" aria-label="搜索" class="group inline-flex items-center gap-1 hover:text-accent focus-outline relative size-8">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-1/2 left-1/2 size-6 -translate-x-1/2 -translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M21 21l-6-6" /></svg> <span class="sr-only">搜索</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <button id="theme-btn" class="focus-outline hover:[&>svg]:stroke-accent relative size-12 p-4 sm:size-8" title="切换深浅色" aria-label="auto" aria-live="polite"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 3h.393a7.5 7.5 0 0 0 7.92 12.446A9 9 0 1 1 12 2.992z" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M14.828 14.828a4 4 0 1 0-5.656-5.656 4 4 0 0 0 5.656 5.656M6.343 17.657l-1.414 1.414M6.343 6.343 4.929 4.929M17.657 6.343l1.414-1.414M17.657 17.657l1.414 1.414M4 12H2M12 4V2M20 12h2M12 20v2" /></svg> </button> </li> </ul> </nav> </div> </header> <script type="module">function c(){const e=document.querySelector("#menu-btn"),t=document.querySelector("#menu-items"),n=document.querySelector("#menu-icon"),s=document.querySelector("#close-icon");if(!e||!t||!n||!s)return;const a=e.dataset.labelOpen??"Open menu",l=e.dataset.labelClose??"Close menu";e.addEventListener("click",()=>{const o=e.getAttribute("aria-expanded")==="true";e.setAttribute("aria-expanded",o?"false":"true"),e.setAttribute("aria-label",o?a:l),t.classList.toggle("hidden"),t.classList.toggle("grid"),n.classList.toggle("hidden"),s.classList.toggle("hidden")})}c();document.addEventListener("astro:after-swap",c);</script> <div class="app-layout flex items-center justify-start"><a id="back-button" href="/" class="group inline-flex items-center gap-1 hover:text-accent focus-outline hover:text-foreground/75 -ms-2 mt-8 mb-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="m15 6-6 6 6 6" /></svg><span>返回列表</span> </a></div><script type="module">function o(){const t=document.querySelector("#back-button"),e=sessionStorage.getItem("backUrl");e&&t&&(t.href=e)}document.addEventListener("astro:page-load",o);o();</script> <main id="main-content" class="app-layout" data-pagefind-body> <a href="/categories/go/" class="text-accent mb-4 block w-fit text-sm font-medium" data-pagefind-filter="栏目"> Go </a>  <h1 style="view-transition-name:u004eceu004e00u006761u006162-sql-u005230u006e38u006807u005206u009875u00ff1au0091cdu0065b0u007406u0089e3-my-sql-u0067e5u008be2u004e0eu007d22u005f15" class="text-foreground inline-block text-2xl leading-snug font-bold sm:text-3xl"> 从一条慢 SQL 到游标分页：重新理解 MySQL 查询与索引 </h1> <div class="my-2 flex items-center gap-2"> <div class="text-muted-foreground flex items-center gap-x-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 min-w-5.5" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM16 3v4M8 3v4M4 11h16M7 14h.013M10.01 14h.005M13.01 14h.005M16.015 14h.005M13.015 17h.005M7.01 17h.005M10.01 17h.005" /></svg>  <time class="text-sm sm:text-base" datetime="2026-11-30T10:10:00.000Z"> 2026 年 11 月 30 日 </time> </div> <span aria-hidden="true" class="text-muted-foreground max-sm:hidden hidden">
+|
+</span>  </div> <article id="article" class="mt-8 w-full app-prose max-w-app prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)"> <p>线上列表接口变慢时，排查的第一反应往往是“看有没有建索引”。但实际排过几次慢查询就会发现，更常见也更棘手的情况是：<strong>索引明明建了，查询依然很慢，甚至优化器干脆放弃不用它</strong>。</p>
+<p>本文从一张 10 万行测试表（模拟千万级列表查询，高频按 <code>owner_id</code>、<code>status</code>、<code>updated_at</code> 过滤并倒序分页）出发，沿着“建了索引依然慢 → 排序拖垮 CPU → 优化器弃用索引 → 深分页与 <code>COUNT(*)</code> 雪崩”的顺序，把查询优化的核心机制串成一条完整的排障链。</p>
+<p>文中所有 <code>EXPLAIN</code> 与耗时输出均实测于 <strong>MySQL 8.4.13（InnoDB，macOS arm64 容器，<code>crm_leads</code> 共 100,000 行，其中 <code>owner_id = 10086</code> 占 20,000 行）</strong>，配套 Go 游标分页代码与表驱动单测位于仓库 <code>examples/go/mysql/cursor-pagination/</code>。</p>
+<h2 id="目录">目录</h2>
+<p></p><details><summary>展开文章目录</summary><p></p>
+<ul>
+<li><a href="#%E5%BB%BA%E4%BA%86%E7%B4%A2%E5%BC%95%E5%8D%B4%E4%BE%9D%E7%84%B6%E5%BE%88%E6%85%A2%E8%81%9A%E7%B0%87%E7%B4%A2%E5%BC%95%E4%BA%8C%E7%BA%A7%E7%B4%A2%E5%BC%95%E4%B8%8E%E5%9B%9E%E8%A1%A8">建了索引却依然很慢：聚簇索引、二级索引与回表</a></li>
+<li><a href="#%E8%81%94%E5%90%88%E7%B4%A2%E5%BC%95%E6%9C%80%E5%B7%A6%E5%89%8D%E7%BC%80%E4%B8%8E%E6%8E%92%E5%BA%8F%E6%B6%88%E9%99%A4">联合索引、最左前缀与排序消除</a>
+<ul>
+<li><a href="#order-by-%E6%B6%88%E9%99%A4%E6%8E%92%E5%BA%8Fin-%E7%9A%84%E4%BB%A3%E4%BB%B7%E4%B8%8E%E5%90%8C%E5%90%91%E4%B8%BB%E9%94%AE%E5%85%9C%E5%BA%95"><code>ORDER BY</code> 消除排序、<code>IN</code> 的代价与同向主键兜底</a></li>
+</ul>
+</li>
+<li><a href="#%E4%B8%BA%E4%BB%80%E4%B9%88%E4%BC%98%E5%8C%96%E5%99%A8%E4%BC%9A%E5%BC%83%E7%94%A8%E7%B4%A2%E5%BC%95%E5%A4%B1%E6%95%88%E8%BE%B9%E7%95%8C%E4%B8%8E-explain-%E8%AF%BB%E6%B3%95">为什么优化器会弃用索引：失效边界与 <code>EXPLAIN</code> 读法</a></li>
+<li><a href="#%E6%B7%B1%E5%88%86%E9%A1%B5%E9%9B%AA%E5%B4%A9%E5%BB%B6%E8%BF%9F%E5%85%B3%E8%81%94%E6%B8%B8%E6%A0%87%E5%88%86%E9%A1%B5%E4%B8%8E-go-%E8%90%BD%E5%9C%B0">深分页雪崩：延迟关联、游标分页与 Go 落地</a></li>
+<li><a href="#%E5%8D%83%E4%B8%87%E7%BA%A7%E8%A1%A8%E7%9A%84-count-%E4%BB%A3%E4%BB%B7%E4%B8%8E%E9%AB%98%E7%B2%BE%E5%BA%A6%E9%80%89%E5%9E%8B">千万级表的 <code>COUNT(*)</code> 代价与高精度选型</a></li>
+</ul>
+<p></p></details><p></p>
+<h2 id="建了索引却依然很慢聚簇索引二级索引与回表">建了索引却依然很慢：聚簇索引、二级索引与回表</h2>
+<p>InnoDB 的主表本身就是一棵按主键 <code>id</code> 排序的 B+Tree，叶子节点直接存放整行数据，称为<strong>聚簇索引（Clustered Index）</strong>。而在 <code>owner_id</code> 上单独建的普通索引叫<strong>二级索引（Secondary Index）</strong>，它的叶子节点<strong>只存 <code>(索引列, 主键 id)</code></strong>，不存其他业务字段。</p>
+<p>查询能不能快起来，第一道分界线就看 <strong>要查的列，能不能全部在二级索引里凑齐</strong>。</p>
+<p>当表上只有单列索引 <code>idx_owner(owner_id)</code> 时，对比下面两条同样命中 20,000 行的 SQL：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>-- A: SELECT id FROM crm_leads WHERE owner_id = 10086;</span></span>
+<span class="line"><span>-> Covering index lookup on crm_leads using idx_owner (owner_id=10086)</span></span>
+<span class="line"><span>   (actual time=0.454..3.46 rows=20000 loops=1)</span></span>
+<span class="line"><span>   EXPLAIN Extra: Using index</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- B: SELECT id, status FROM crm_leads WHERE owner_id = 10086;</span></span>
+<span class="line"><span>-> Index lookup on crm_leads using idx_owner (owner_id=10086)</span></span>
+<span class="line"><span>   (actual time=5.55..24.1 rows=20000 loops=1)</span></span>
+<span class="line"><span>   EXPLAIN Extra: NULL</span></span></code></pre>
+<p>只多查了一个 <code>status</code>，耗时从 <strong><code>3.46 ms</code></strong> 涨到 <strong><code>24.1 ms</code></strong>（慢了近 7 倍）。A 查询需要的 <code>id</code> 恰好就在 <code>idx_owner</code> 叶子节点上，顺着索引扫完直接返回（<code>Using index</code>，即<strong>覆盖索引</strong>），零回表；B 查询因为 <code>idx_owner</code> 里没有 <code>status</code>，引擎被迫拿着这 20,000 个乱序的 <code>id</code> 一条条跳去聚簇索引查整行，做了 20,000 次<strong>回表</strong>。</p>
+<p>放到线上大表里，当命中比例高到 20%~30% 以上时，几十万次离散回表产生的<strong>随机 IO</strong> 会比顺着聚簇索引叶子链表从头扫到尾的<strong>顺序 IO</strong> 更慢，这就是优化器有时宁愿全表扫也不用索引的根本原因。当然，也不能为了覆盖索引把 <code>customer_name</code>、<code>remark</code> 这类宽字段无脑全塞进联合索引，否则二级索引自身膨胀、每次写入都要同步维护，反而引发严重的写放大。</p>
+<h2 id="联合索引最左前缀与排序消除">联合索引、最左前缀与排序消除</h2>
+<p>换成联合索引 <code>idx_owner_status_updated (owner_id, status, updated_at)</code> 后，B+Tree 叶子节点严格按从左到右的字典序排队：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>(10086, 1, '2026-01-01')</span></span>
+<span class="line"><span>(10086, 1, '2026-01-05')</span></span>
+<span class="line"><span>(10086, 2, '2026-01-02')</span></span>
+<span class="line"><span>(10086, 2, '2026-01-09')</span></span>
+<span class="line"><span>(10087, 1, '2026-01-01')</span></span></code></pre>
+<p>所谓“最左前缀”与“范围截断”，本质上只有一句话：<strong>只有前面的列固定为等值，后面的列才是整体有序的</strong>。跑 4 条典型 <code>EXPLAIN</code> 对照：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>-- 1) WHERE owner_id = 10086 AND status = 2 (SELECT id, customer_name)</span></span>
+<span class="line"><span>type=ref   | key_len=9  | ref=const,const | rows=5000  | Extra=NULL</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 2) WHERE owner_id = 10086 AND status >= 2 AND updated_at >= '2026-02-01'</span></span>
+<span class="line"><span>type=range | key_len=14 | rows=18780      | filtered=33.33 | Extra=Using index condition</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 3) WHERE status = 2 (SELECT id, customer_name)</span></span>
+<span class="line"><span>type=ALL   | key=NULL   | rows=96175      | Extra=Using where</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 4) WHERE status = 2 (SELECT id)</span></span>
+<span class="line"><span>type=index | key=idx_owner_status_updated | rows=96175 | Extra=Using where; Using index</span></span></code></pre>
+<p>这 4 行输出把几个容易混淆的边界分得很清：前两列等值命中连续区间叫 <strong><code>ref</code></strong>；遇到范围条件叫 <strong><code>range</code></strong>；丢失前导列且需回表退化为全表扫描 <strong><code>ALL</code></strong>；丢失前导列但只查 <code>id</code> 时，因为二级索引比主表薄，引擎会从头到尾扫完整棵二级索引（<strong><code>index</code></strong>，全索引扫描，注意区别于覆盖索引 <code>Using index</code>）。</p>
+<p>容易被忽略的一点在第 2 条：虽然 <code>status >= 2</code> 截断了 <code>updated_at</code> 的区间定位（必须把整段 18,780 行扫完），但 <code>updated_at</code> 毕竟躺在二级索引叶子节点里，InnoDB 会在遍历索引时顺手把不满足时间条件的行过滤掉，只让达标的约 33.33% 行去回表——这就是 <strong>索引下推（ICP，<code>Using index condition</code>）</strong>。</p>
+<h3 id="order-by-消除排序in-的代价与同向主键兜底"><code>ORDER BY</code> 消除排序、<code>IN</code> 的代价与同向主键兜底</h3>
+<p>列表页通常还要按 <code>updated_at DESC LIMIT 20</code> 排序。对比 <code>status = 2</code> 与 <code>status IN (1, 2)</code> 的 <code>EXPLAIN ANALYZE</code> 实测：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>-- 写法 1: WHERE owner_id = 10086 AND status = 2 ORDER BY updated_at DESC LIMIT 20</span></span>
+<span class="line"><span>Extra: Backward index scan</span></span>
+<span class="line"><span>actual time=0.387..0.392 ms   -- 直接从区间末尾倒摸 20 行，0 排序</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 写法 2: WHERE owner_id = 10086 AND status IN (1, 2) ORDER BY updated_at DESC LIMIT 20</span></span>
+<span class="line"><span>Extra: Using index condition; Using filesort</span></span>
+<span class="line"><span>actual time=33.3 ms           -- 扫描并回表全部 10,000 行再做 Top-20 排序，慢了 85 倍</span></span></code></pre>
+<p><code>status IN (1, 2)</code> 跨了两段各自独立有序的区间，拼起来时间并不连续，于是触发 <code>Using filesort</code>。工程里不要为了迎合 <code>IN</code> 把索引改成 <code>(owner_id, updated_at, status)</code>（一旦最新几万条都是 <code>status = 3</code>，查 <code>status = 1</code> 得空扫几万条），而是保持 <code>(等值列在前, 排序/范围列在后)</code> 不动，把 SQL 改写成 <strong><code>UNION ALL</code> 分治</strong>：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="sql"><code><span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">SELECT</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> id, customer_name, updated_at </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">FROM</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> crm_leads</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> WHERE</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> owner_id </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">=</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 10086</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> AND</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> status</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> =</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 1</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> ORDER BY</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> updated_at </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">DESC</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, id </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">DESC</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> LIMIT</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 20</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">UNION ALL</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">SELECT</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> id, customer_name, updated_at </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">FROM</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> crm_leads</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> WHERE</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> owner_id </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">=</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 10086</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> AND</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> status</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> =</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 2</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> ORDER BY</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> updated_at </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">DESC</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, id </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">DESC</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> LIMIT</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 20</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">ORDER BY</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> updated_at </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">DESC</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, id </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">DESC</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> LIMIT</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 20</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">;</span></span></code></pre>
+<p>两路各自倒扫 20 行写入 <code>&#x3C;union temporary></code>（<code>status = 1</code> 与 <code>2</code> 天然互斥，用 <code>UNION ALL</code> 省去去重开销），外层仅对这 40 行排一次序，总耗时回到 <strong><code>0.532 ms</code></strong>。</p>
+<p>另外，如果 <code>updated_at</code> 精确到秒且存在并发更新，只写 <code>ORDER BY updated_at DESC</code> 在翻页时很容易出现并列记录抖动（重复或漏行），必须加上主键兜底——而且方向必须<strong>同向</strong>：二级索引底层自带 <code>(updated_at ASC, id ASC)</code>，实测 <code>ORDER BY updated_at DESC, id DESC</code> 依然走 <code>Backward index scan</code> 零排序，而一降一升的 <code>ORDER BY updated_at DESC, id ASC</code> 会立刻退化成 <code>Using filesort</code>。</p>
+<h2 id="为什么优化器会弃用索引失效边界与-explain-读法">为什么优化器会弃用索引：失效边界与 <code>EXPLAIN</code> 读法</h2>
+<p>B+Tree 二分查找的前提是：<strong>查询目标与树内存储的排序键遵循同一套单调顺序</strong>。</p>
+<p>假设 <code>phone</code> 是 <code>VARCHAR(32)</code> 并建了索引 <code>idx_phone</code>，如果 Go 代码不小心把手机号当数字传入（<code>WHERE phone = 13800000005</code>），MySQL 会按规则把字符串转成浮点数再比（等价 <code>CAST(phone AS DOUBLE) = 13800000005</code>）。而 <code>'+13800000005'</code>、<code>'013800000005'</code>、<code>'13800000005abc'</code> 转成数字都相等，在原字符串树里却四散分布，无法二分剪枝。</p>
+<p>实测对比（<code>EXPLAIN</code> 紧跟 <code>SHOW WARNINGS</code> 可以直接看到优化器拒用索引的明确原因）：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>-- 1) WHERE phone = '13800000005'</span></span>
+<span class="line"><span>type=ref | key=idx_phone | key_len=130 | rows=1</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 2) WHERE phone = 13800000005 (转换落在索引列 phone 上)</span></span>
+<span class="line"><span>type=ALL | possible_keys=idx_phone | key=NULL | rows=96175 | Extra=Using where</span></span>
+<span class="line"><span>SHOW WARNINGS -> Code 1739:</span></span>
+<span class="line"><span>  Cannot use ref access on index 'idx_phone' due to type or collation conversion on field 'phone'</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 3) 反例：WHERE owner_id = '10086' AND status = '2' (转换落在右边常量上)</span></span>
+<span class="line"><span>type=ref | key=idx_owner_status_updated | key_len=9 | rows=5000</span></span></code></pre>
+<p>同理，显式函数 <code>DATE(updated_at) = '2026-01-02'</code> 也应把计算移到右侧常量区间（<code>updated_at >= '2026-01-02 00:00:00' AND updated_at &#x3C; '2026-01-03 00:00:00'</code>）。</p>
+<p>即便写法完全规范，优化器也会按 <strong>IO + CPU 成本</strong> 决定是否放弃索引。在 <code>updated_at</code> 上加索引 <code>idx_updated</code> 后实测：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>-- 1) 命中 30,001 行 (30%)，需要回表拿 customer_name, phone</span></span>
+<span class="line"><span>type=ALL   | possible_keys=idx_updated | key=NULL        | rows=96175</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 2) 同样 30% 范围，仅改为 SELECT id（消灭回表）</span></span>
+<span class="line"><span>type=range | possible_keys=...,idx_updated | key=idx_updated | rows=48087 | Extra=Using where; Using index</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 3) 依然回表，但时间收窄到 ~6,400 行 (6.4%)</span></span>
+<span class="line"><span>type=range | possible_keys=idx_updated | key=idx_updated | rows=6401  | Extra=Using index condition</span></span></code></pre>
+<p>日常排查拿到 <code>EXPLAIN</code>，按 5 个信号扫一遍就能定位八成问题：<code>possible_keys</code> 有值但 <code>key=NULL</code> 说明优化器嫌回表贵或触发了隐式转换；<code>type</code> 看是否退化到 <code>index</code>/<code>ALL</code>；<code>key_len</code> 用字节数倒推联合索引实际用到了前几列；<code>rows</code> 大而 <code>filtered</code> 极小说明扫了一堆废行才过滤；<code>Extra</code> 重点盯 <code>Using filesort</code> 和 <code>Using temporary</code>。</p>
+<h2 id="深分页雪崩延迟关联游标分页与-go-落地">深分页雪崩：延迟关联、游标分页与 Go 落地</h2>
+<p>执行 <code>LIMIT 4980, 20</code> 且需要非索引列时，引擎会先按顺序回表 5000 次，再由 Server 层把前 4980 行全部扔掉。在 <code>crm_leads</code> 上对同一批末尾 20 行实测 4 种写法：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>-- 1) 原生深分页 LIMIT 4980, 20（回表 5000 次再丢弃前 4980 行）</span></span>
+<span class="line"><span>actual time=16.1 ms</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 2) 延迟关联（子查询覆盖索引只扫 id，外层仅拿 20 个 id 回表，支持任意跳页）</span></span>
+<span class="line"><span>actual time=1.45 ms</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 3) 踩坑写法：AND (updated_at, id) &#x3C; ('2026-01-01 00:08:00', 500)</span></span>
+<span class="line"><span>actual time=6.01 ms   -- MySQL 8.4 未走区间定位，退化为从头倒扫 4996 行再 Filter</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>-- 4) 游标分页正确写法：AND (updated_at &#x3C; ? OR (updated_at = ? AND id &#x3C; ?))</span></span>
+<span class="line"><span>actual time=0.16 ms   -- 真走 Index range scan，仅扫 20 行、回表 20 次</span></span></code></pre>
+<p>两种治法对应不同产品形态：后台页码栏必须支持任意跳页时，用<strong>延迟关联 + 限制最大页深</strong>；无限下滑列表或批量导出不需要跳页时，直接上<strong>游标分页（Seek Method）</strong>，耗时恒定在 <code>O(1)</code>。需要留神上面第 3 条的实测坑——联合索引等值前缀后面别偷懒写 <code>(updated_at, id) &#x3C; (?, ?)</code>，展开写成 <code>OR</code> 条件才能确保命中 <code>Index range scan</code>；如果是离线全量导出，还应改用不可变的单调 <code>id > last_id</code> 做游标，避免翻页中途记录被更新而漂移漏行。</p>
+<p>在仓库 <code>examples/go/mysql/cursor-pagination/cursor.go</code> 中，落地游标分页时守住了 3 个工程边界：<code>page_size</code> 强制钳位（1～100）防恶意大参数、不透明 <code>base64.RawURLEncoding</code> 游标并对齐 <code>DATETIME</code> 精度，以及用 <strong><code>LIMIT N + 1</code></strong> 判断 <code>HasMore</code>，直接省掉一次 <code>SELECT COUNT(*)</code>：</p>
+<pre class="astro-code astro-code-themes min-light night-owl mt-8" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="go"><code><span class="line"><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">// BuildLeadsQuery builds a keyset-paginated SQL query requesting limit+1 rows</span></span>
+<span class="line"><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">// so the caller can determine HasMore without running SELECT COUNT(*).</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">func</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> BuildLeadsQuery</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">ownerID</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> int64</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">status</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> int8</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">cur</span><span style="--shiki-light:#D32F2F;--shiki-dark:#7FDBCA"> *</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">Cursor</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">pageSize</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> int</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) (</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">string</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, []</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">any</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) {</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">	limit</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> ClampPageSize</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">pageSize</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	const</span><span style="--shiki-light:#1976D2;--shiki-dark:#82AAFF"> baseSelect</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> =</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD"> `</span><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">SELECT id, owner_id, status, customer_name, phone, updated_at</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">FROM crm_leads</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">WHERE owner_id = ? AND status = ?</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">`</span></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">	args</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> []</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">any</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">{</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ownerID</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">status</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">}</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">	query</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> baseSelect</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> cur</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> !=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		t</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> time</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">UnixMicro</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">cur</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">UpdatedAtMicro</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">).</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">UTC</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">()</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		query</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> +=</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD"> `</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">  AND (updated_at &#x3C; ? OR (updated_at = ? AND id &#x3C; ?))</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">`</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		args</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> =</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> append</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">args</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">t</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">t</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">cur</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ID</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	}</span></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">	query</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> +=</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD"> `</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">ORDER BY updated_at DESC, id DESC</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">LIMIT ?</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">`</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">	args</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> =</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> append</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">args</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">limit</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">+</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C">1</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	return</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> query</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">args</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">}</span></span></code><span class="absolute py-1 text-foreground text-xs font-medium leading-4 pl-4 pr-2 before:inline-block before:size-1 before:bg-green-500 before:rounded-full before:absolute before:top-[45%] before:left-2 left-2 top-(--file-name-offset) border rounded-md bg-background">examples/go/mysql/cursor-pagination/cursor.go</span></pre>
+<p>运行单元测试与两页实连验证：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span># cd examples/go &#x26;&#x26; go test -v ./mysql/cursor-pagination &#x26;&#x26; go run ./mysql/cursor-pagination</span></span>
+<span class="line"><span>PASS</span></span>
+<span class="line"><span>ok  examples/mysql/cursor-pagination 0.779s</span></span>
+<span class="line"><span>COUNT(*) = 5000 (took 1.222ms)</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== Page 1 (has_more=true, next_cursor=eyJ0IjoxNzY3MzI1NTA1MDAwMDAwLCJpZCI6OTk5MDV9) ===</span></span>
+<span class="line"><span>  id=99985 owner=10086 status=2 name=客户_099985 updated_at=2026-01-02 03:46:25</span></span>
+<span class="line"><span>  ...</span></span>
+<span class="line"><span>  id=99905 owner=10086 status=2 name=客户_099905 updated_at=2026-01-02 03:45:05</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== Page 2 (has_more=true, next_cursor=eyJ0IjoxNzY3MzI1NDA1MDAwMDAwLCJpZCI6OTk4MDV9) ===</span></span>
+<span class="line"><span>  id=99885 owner=10086 status=2 name=客户_099885 updated_at=2026-01-02 03:44:45</span></span>
+<span class="line"><span>  ...</span></span>
+<span class="line"><span>  id=99805 owner=10086 status=2 name=客户_099805 updated_at=2026-01-02 03:43:25</span></span></code></pre>
+<h2 id="千万级表的-count-代价与高精度选型">千万级表的 <code>COUNT(*)</code> 代价与高精度选型</h2>
+<p>最后补上列表页常伴随的另一个痛点：总条数统计。</p>
+<p>因为 InnoDB 支持 MVCC 多版本并发，不同事务同一时刻看到的行数可能不同，所以它不像 MyISAM 那样在表头保存全局精确总行数。执行 <code>SELECT COUNT(*)</code>（与 <code>COUNT(1)</code> 几乎等价，而 <code>COUNT(可空非索引列)</code> 会退化全表扫 <code>ALL</code>）时，引擎会挑最薄的一棵二级索引从头扫到尾（<code>type=index, Using index</code>）。</p>
+<p>在线高频接口直接扫千万级 <code>COUNT(*)</code> 虽然<strong>不会锁表</strong>，但依然会一口气带来 4 个资源代价：单次 <code>O(N)</code> 扫几万到几十万个 16 KB 索引页、几十 QPS 并发打满 CPU、慢查询占死 Go <code>*sql.DB</code> 连接池，以及反复刷入冷索引页污染 Buffer Pool。至于 <code>SHOW TABLE STATUS</code> 的 <code>Rows</code>（本机 10 万行表实测估成 <code>98100</code>）误差太大且不支持 <code>WHERE</code>；<code>SELECT MAX(id)</code> 虽然 <code>EXPLAIN</code> 能走到 <code>Select tables optimized away</code> 极快返回，但删除和事务回滚会留下自增空洞（实测 <code>Auto_increment</code> 已跳到 <code>131071</code>），同样不能当总行数。</p>
+<p>工程里低成本拿 <code>count</code>，按精度与条件维度做取舍：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th align="left">业务诉求</th><th align="left">推荐方案</th><th align="left">代价与边界</th></tr></thead><tbody><tr><td align="left">不需要精确总数</td><td align="left"><code>LIMIT N + 1</code> 判 <code>has_more</code>，或 <code>LIMIT 1001</code> 只显示 <code>1000+</code>（实测 <code>0.894 ms</code>）</td><td align="left">无精确总页码</td></tr><tr><td align="left">绝对高精度 + 维度固定</td><td align="left">MySQL 事务内独立计数表（同事务加减 <code>cnt</code>，高并发拆 <code>slot 0..15</code> 分槽 <code>SUM</code>）</td><td align="left">只适合固定少数维度，不能任意组合条件</td></tr><tr><td align="left">允许短暂延迟 + 极低读成本</td><td align="left">Redis <code>INCR/DECR</code> + 定时从只读从库 <code>COUNT(*)</code> 校准，或缓存热点条件 <code>COUNT</code></td><td align="left">存在短暂不一致，需对账兜底</td></tr><tr><td align="left">多条件自由组合 + 精确总数</td><td align="left">窄覆盖索引放只读从库抗压；复杂多维筛选用 Binlog 同步到 Elasticsearch</td><td align="left">从库与 ES 均存在毫秒～秒级同步延迟</td></tr></tbody></table> </article> <hr class="my-8 border-dashed">  <div id="btt-btn-container" class="fixed inset-e-4 bottom-8 z-50 md:sticky md:inset-e-auto md:float-end md:me-1 translate-y-14 opacity-0 transition duration-500"> <button data-button="back-to-top" class="group bg-background relative px-2 py-1 size-14 rounded-full shadow-xl md:h-8 md:w-fit md:rounded-md md:shadow-none md:focus-visible:rounded-none md:bg-background/35 md:bg-clip-padding md:backdrop-blur-lg"> <span id="progress-indicator" class="absolute inset-0 -z-10 block size-14 scale-110 rounded-full bg-transparent md:hidden md:h-8 md:rounded-md"></span> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block rotate-90 md:hidden" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <span class="group-hover:text-accent sr-only text-sm md:not-sr-only"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 5v14M16 9l-4-4M8 9l4-4" /></svg> 回到顶部 </span> </button> </div> <script data-astro-rerun>
+  function backToTop() {
+    const rootElement = document.documentElement;
+    const btnContainer = document.querySelector("#btt-btn-container");
+    const backToTopBtn = document.querySelector("[data-button='back-to-top']");
+    const progressIndicator = document.querySelector("#progress-indicator");
+
+    if (!rootElement || !btnContainer || !backToTopBtn || !progressIndicator)
+      return;
+
+    backToTopBtn.addEventListener("click", () => {
+      document.body.scrollTop = 0;
+      document.documentElement.scrollTop = 0;
+    });
+
+    let lastVisible = null;
+    function handleScroll() {
+      const scrollTotal = rootElement.scrollHeight - rootElement.clientHeight;
+      const scrollTop = rootElement.scrollTop;
+      const scrollPercent = Math.floor((scrollTop / scrollTotal) * 100);
+
+      progressIndicator.style.setProperty(
+        "background-image",
+        `conic-gradient(var(--accent), var(--accent) ${scrollPercent}%, transparent ${scrollPercent}%)`
+      );
+
+      const isVisible = scrollTop / scrollTotal > 0.3;
+
+      if (isVisible !== lastVisible) {
+        btnContainer.classList.toggle("opacity-100", isVisible);
+        btnContainer.classList.toggle("translate-y-0", isVisible);
+        btnContainer.classList.toggle("opacity-0", !isVisible);
+        btnContainer.classList.toggle("translate-y-14", !isVisible);
+        lastVisible = isVisible;
+      }
+    }
+
+    let ticking = false;
+    document.addEventListener("scroll", () => {
+      if (!ticking) {
+        window.requestAnimationFrame(() => {
+          handleScroll();
+          ticking = false;
+        });
+        ticking = true;
+      }
+    });
+  }
+  backToTop();
+</script> <ul class="mt-4 mb-8 flex flex-wrap gap-4 sm:my-8"> <li> <a href="/tags/mysql/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-1"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> MySQL </a> </li><li> <a href="/tags/索引/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 索引 </a> </li><li> <a href="/tags/explain/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-3"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> EXPLAIN </a> </li><li> <a href="/tags/深分页/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-4"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 深分页 </a> </li><li> <a href="/tags/go/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-5"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Go </a> </li><li> <a href="/tags/复习/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-6"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 复习 </a> </li> </ul>  <hr class="my-8 border-dashed"> <div data-pagefind-ignore class="my-8 grid grid-cols-1 gap-6 sm:grid-cols-2"> <a href="/posts/go/mysql-innodb-transactions-and-locks/" class="flex w-full gap-1 hover:opacity-75"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <div> <span>上一篇</span> <div class="text-accent/85 text-sm">从一条 UPDATE 到 InnoDB 锁：重新理解 MySQL 事务底层</div> </div> </a> <a href="/posts/go/benchmark-pprof-and-trace/" class="flex w-full justify-end gap-1 text-end hover:opacity-75 sm:col-start-2"> <div> <span>下一篇</span> <div class="text-accent/85 text-sm">从 Benchmark 到 trace：重新理解 Go 性能诊断</div> </div> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M13 18l6-6M13 6l6 6" /></svg> </a> </div> </main> <footer class="app-layout mt-auto"> <div class="border-border flex flex-col items-center justify-between border-t py-6 sm:flex-row-reverse sm:py-4"> <div class="flex flex-wrap items-center gap-1"> <a href="https://github.com/julesChu12/blog-code" title="示例代码仓库" class="group inline-flex items-center gap-1 hover:text-accent p-2 hover:rotate-6 sm:p-1">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 scale-125 fill-transparent stroke-current stroke-2 opacity-90 group-hover:fill-transparent sm:scale-110" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" /></svg> <span class="sr-only">示例代码仓库</span>  </a> </div> <div class="my-2 flex flex-col items-center whitespace-nowrap sm:flex-row"> <span> &#169; 2026</span> <span class="hidden sm:inline">&nbsp;|&nbsp;</span> <span>保留所有权利。</span> </div> </div> </footer>   <script type="module">const c="theme",n="light",o="dark";function s(){const e=localStorage.getItem(c);return e||(window.matchMedia("(prefers-color-scheme: dark)").matches?o:n)}let t=window.__theme?.value??s();function a(){localStorage.setItem(c,t),m()}function m(){const e=document.firstElementChild;e?.setAttribute("data-theme",t),e?.classList.toggle("dark",t===o),document.querySelector("#theme-btn")?.setAttribute("aria-label",t===o?"切换至浅色":"切换至深色");const r=window.getComputedStyle(document.body).backgroundColor;document.querySelector("meta[name='theme-color']")?.setAttribute("content",r)}function d(){m(),document.querySelector("#theme-btn")?.addEventListener("click",()=>{t=t===n?o:n,a()})}d();document.addEventListener("astro:after-swap",d);document.addEventListener("astro:before-swap",e=>{const r=document.querySelector("meta[name='theme-color']")?.getAttribute("content");r&&e.newDocument.querySelector("meta[name='theme-color']")?.setAttribute("content",r)});window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",({matches:e})=>{t=e?o:n,a()});</script> </body> </html> <script data-astro-rerun>
+  function addHeadingLinks() {
+    const headings = Array.from(
+      document.querySelectorAll("h2, h3, h4, h5, h6")
+    );
+    for (const heading of headings) {
+      heading.classList.add("group");
+      const link = document.createElement("a");
+      link.className =
+        "heading-link ms-2 no-underline opacity-75 md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100";
+      link.href = "#" + heading.id;
+
+      const span = document.createElement("span");
+      span.ariaHidden = "true";
+      span.innerText = "#";
+      link.appendChild(span);
+      heading.appendChild(link);
+    }
+  }
+  addHeadingLinks();
+
+  function attachCopyButtons() {
+    const copyButtonLabel = "复制";
+    const codeBlocks = Array.from(document.querySelectorAll("pre"));
+
+    for (const codeBlock of codeBlocks) {
+      const wrapper = document.createElement("div");
+      wrapper.style.position = "relative";
+
+      const computedStyle = getComputedStyle(codeBlock);
+      const hasFileNameOffset =
+        computedStyle.getPropertyValue("--file-name-offset").trim() !== "";
+
+      const topClass = hasFileNameOffset
+        ? "top-(--file-name-offset)"
+        : "-top-3";
+
+      const copyButton = document.createElement("button");
+      copyButton.className = `copy-code absolute end-3 ${topClass} rounded bg-muted border border-muted px-2 py-1 text-xs leading-4 text-foreground font-medium`;
+      copyButton.innerHTML = copyButtonLabel;
+      codeBlock.setAttribute("tabindex", "0");
+      codeBlock.appendChild(copyButton);
+
+      codeBlock?.parentNode?.insertBefore(wrapper, codeBlock);
+      wrapper.appendChild(codeBlock);
+
+      copyButton.addEventListener("click", async () => {
+        await copyCode(codeBlock, copyButton);
+      });
+    }
+
+    async function copyCode(block, button) {
+      const code = block.querySelector("code");
+      const text = code?.innerText;
+
+      try {
+        await navigator.clipboard.writeText(text ?? "");
+        button.innerText = "已复制";
+      } catch {
+        button.innerText = "请手动复制";
+      }
+
+      setTimeout(() => {
+        button.innerText = copyButtonLabel;
+      }, 700);
+    }
+  }
+  attachCopyButtons();
+
+  /** Accessible image lightbox for article images. */
+  function initLightbox() {
+    const article = document.getElementById("article");
+    if (!article) return;
+
+    const prefersReducedMotion = () =>
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    let overlay = null;
+    let lastFocused = null;
+
+    // Defer attribute mutations so they don't push the LCP timestamp.
+    // Event listeners below use delegation and don't need the attributes to exist yet.
+    requestAnimationFrame(() => {
+      const images = Array.from(article.querySelectorAll("img"));
+      for (const image of images) {
+        if (image.closest("a")) continue;
+        image.setAttribute("role", "button");
+        image.setAttribute("tabindex", "0");
+        image.setAttribute("aria-haspopup", "dialog");
+        image.setAttribute(
+          "aria-label",
+          image.alt ? `放大图片：${image.alt}` : "放大图片"
+        );
+      }
+    });
+
+    function open(src, alt, trigger) {
+      if (overlay) return;
+      lastFocused = trigger ?? document.activeElement;
+
+      overlay = document.createElement("div");
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-label", alt ? `图片预览：${alt}` : "图片预览");
+      overlay.className =
+        "fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70 backdrop-blur-sm opacity-0 transition-opacity duration-200 motion-reduce:transition-none";
+
+      const closeButton = document.createElement("button");
+      closeButton.type = "button";
+      closeButton.setAttribute("aria-label", "关闭图片预览");
+      closeButton.className =
+        "absolute end-4 top-4 rounded p-2 text-3xl leading-none text-white";
+      closeButton.innerHTML = "&#10005;";
+      closeButton.addEventListener("click", close);
+
+      const image = document.createElement("img");
+      image.src = src;
+      image.alt = "";
+      image.className =
+        "max-h-[90dvh] max-w-[90dvw] cursor-default object-contain";
+
+      overlay.append(closeButton, image);
+      overlay.addEventListener("click", e => {
+        if (e.target === overlay && currentScale <= 1) close();
+      });
+
+      let currentScale = 1;
+      let translateX = 0;
+      let translateY = 0;
+      let initialDist = 0;
+      let initialScale = 1;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panStartTranslateX = 0;
+      let panStartTranslateY = 0;
+      let lastTapTime = 0;
+
+      function applyTransform() {
+        image.style.transform = `scale(${currentScale}) translate(${translateX}px, ${translateY}px)`;
+      }
+
+      function resetTransform() {
+        currentScale = 1;
+        translateX = 0;
+        translateY = 0;
+        image.style.transform = "";
+      }
+
+      overlay.addEventListener(
+        "touchstart",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            initialDist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            initialScale = currentScale;
+          } else if (t.length === 1) {
+            const now = Date.now();
+            if (now - lastTapTime < 300) {
+              e.preventDefault();
+              if (currentScale > 1) {
+                resetTransform();
+              } else {
+                currentScale = 2;
+                translateX = 0;
+                translateY = 0;
+                applyTransform();
+              }
+              lastTapTime = 0;
+              panStartX = t[0].clientX;
+              panStartY = t[0].clientY;
+              panStartTranslateX = translateX;
+              panStartTranslateY = translateY;
+            } else {
+              lastTapTime = now;
+              if (currentScale > 1) {
+                panStartX = t[0].clientX;
+                panStartY = t[0].clientY;
+                panStartTranslateX = translateX;
+                panStartTranslateY = translateY;
+              }
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener(
+        "touchmove",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            e.preventDefault();
+            const dist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            currentScale = Math.min(
+              4,
+              Math.max(1, initialScale * (dist / initialDist))
+            );
+            applyTransform();
+          } else if (t.length === 1) {
+            if (currentScale > 1) {
+              e.preventDefault();
+              translateX =
+                panStartTranslateX + (t[0].clientX - panStartX) / currentScale;
+              translateY =
+                panStartTranslateY + (t[0].clientY - panStartY) / currentScale;
+              const maxX = Math.max(
+                0,
+                (image.clientWidth - overlay.clientWidth / currentScale) / 2
+              );
+              const maxY = Math.max(
+                0,
+                (image.clientHeight - overlay.clientHeight / currentScale) / 2
+              );
+              translateX = Math.min(maxX, Math.max(-maxX, translateX));
+              translateY = Math.min(maxY, Math.max(-maxY, translateY));
+              applyTransform();
+            } else {
+              e.preventDefault();
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener("touchend", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      overlay.addEventListener("touchcancel", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      document.body.appendChild(overlay);
+      document.body.style.overflow = "hidden";
+      document.addEventListener("keydown", onKeyDown);
+      window.__closeLightbox = close;
+
+      requestAnimationFrame(() => overlay?.classList.add("opacity-100"));
+      closeButton.focus();
+    }
+
+    function close() {
+      if (!overlay) return;
+      const el = overlay;
+      overlay = null;
+      window.__closeLightbox = null;
+
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = "";
+      lastFocused?.focus();
+      lastFocused = null;
+
+      if (prefersReducedMotion()) {
+        el.remove();
+        return;
+      }
+      const remove = () => el.remove();
+      el.addEventListener("transitionend", remove, { once: true });
+      setTimeout(remove, 250); // fallback in case transitionend never fires
+      el.classList.remove("opacity-100");
+    }
+
+    function onKeyDown(e) {
+      if (e.key === "Escape") {
+        close();
+      } else if (e.key === "Tab") {
+        trapFocus(e);
+      }
+    }
+
+    // Keep keyboard focus inside the open dialog.
+    function trapFocus(e) {
+      if (!overlay) return;
+      const focusables = overlay.querySelectorAll(
+        'a[href], button, [tabindex]:not([tabindex="-1"])'
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+
+    function triggerFromEvent(e) {
+      const image = e.target.closest("img");
+      if (!image || !article.contains(image) || image.closest("a")) return null;
+      return image;
+    }
+
+    function activate(image) {
+      open(image.currentSrc || image.src, image.alt, image);
+    }
+
+    article.addEventListener("click", e => {
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+
+    article.addEventListener("keydown", e => {
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+  }
+  initLightbox();
+
+  if (!window.__lightboxSwapBound) {
+    window.__lightboxSwapBound = true;
+    document.addEventListener("astro:before-swap", () =>
+      window.__closeLightbox?.()
+    );
+  }
+
+  document.addEventListener("astro:after-swap", () =>
+    window.scrollTo({ left: 0, top: 0, behavior: "instant" })
+  );
+</script>
