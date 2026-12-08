@@ -1,0 +1,895 @@
+<!DOCTYPE html><html dir="ltr" lang="zh-CN" class="overflow-y-scroll scroll-smooth"> <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="canonical" href="https://blog.yunmengspace.com/posts/go/redis-event-loop-and-data-structures/"><meta name="generator" content="Astro v6.4.2"><!-- Primary meta --><title>从一条 GET 到大 Key 治理：Redis 8.4 事件循环与内存编码 | 开发与阅读</title><meta name="title" content="从一条 GET 到大 Key 治理：Redis 8.4 事件循环与内存编码 | 开发与阅读"><meta name="description" content="沿着电商秒杀链路里的一条 GET 与大 Key 事故，拆解 Redis 8.4 的事件循环 ae.c、io-threads 边界、kvobj 与 16 字节对象头、dict 渐进式 rehash、listpack 与跳表选型，以及 DEL vs UNLINK 的真实代价。"><meta name="author" content="博主"><link rel="sitemap" href="/sitemap-index.xml"><!-- Open Graph --><meta property="og:type" content="website"><meta property="og:site_name" content="开发与阅读"><meta property="og:title" content="从一条 GET 到大 Key 治理：Redis 8.4 事件循环与内存编码 | 开发与阅读"><meta property="og:description" content="沿着电商秒杀链路里的一条 GET 与大 Key 事故，拆解 Redis 8.4 的事件循环 ae.c、io-threads 边界、kvobj 与 16 字节对象头、dict 渐进式 rehash、listpack 与跳表选型，以及 DEL vs UNLINK 的真实代价。"><meta property="og:url" content="https://blog.yunmengspace.com/posts/go/redis-event-loop-and-data-structures/"><meta property="og:image" content="https://blog.yunmengspace.com/og.png"><!-- Twitter / X --><meta property="twitter:card" content="summary_large_image"><meta property="twitter:url" content="https://blog.yunmengspace.com/posts/go/redis-event-loop-and-data-structures/"><meta property="twitter:title" content="从一条 GET 到大 Key 治理：Redis 8.4 事件循环与内存编码 | 开发与阅读"><meta property="twitter:description" content="沿着电商秒杀链路里的一条 GET 与大 Key 事故，拆解 Redis 8.4 的事件循环 ae.c、io-threads 边界、kvobj 与 16 字节对象头、dict 渐进式 rehash、listpack 与跳表选型，以及 DEL vs UNLINK 的真实代价。"><meta property="twitter:image" content="https://blog.yunmengspace.com/og.png"><!-- RSS autodiscovery --><link rel="alternate" type="application/rss+xml" title="开发与阅读" href="https://blog.yunmengspace.com/rss.xml"><!-- Filled at runtime by theme.ts to match the current background colour --><meta name="theme-color" content=""><!-- Extra head content injected by child layouts (e.g. JSON-LD, article meta) -->  <meta property="og:type" content="article"> <meta property="article:published_time" content="2026-12-08T03:00:00.000Z"><script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"从一条 GET 到大 Key 治理：Redis 8.4 事件循环与内存编码 | 开发与阅读","datePublished":"2026-12-08T03:00:00.000Z","author":[{"@type":"Person","name":"博主"}]}</script> <!--
+      Inline FOUC-prevention script: sets data-theme on <html> before
+      the browser paints. Runs synchronously, no defer/async.
+    --><script>
+      (function () {
+        const stored = localStorage.getItem("theme");
+        const prefersDark = window.matchMedia(
+          "(prefers-color-scheme: dark)"
+        ).matches;
+        const theme = stored ?? (prefersDark ? "dark" : "light");
+        const root = document.firstElementChild;
+        root?.setAttribute("data-theme", theme);
+        root?.classList.toggle("dark", theme === "dark");
+        // Expose value so theme.ts can skip re-detection.
+        window.__theme = { value: theme };
+      })();
+    </script><meta name="astro-view-transitions-enabled" content="true"><meta name="astro-view-transitions-fallback" content="animate"><script type="module" src="/_astro/ClientRouter.astro_astro_type_script_index_0_lang.CAqDO0tx.js"></script><link rel="stylesheet" href="/_astro/Footer.Dp5e_wdb.css">
+<style>@keyframes astroFadeInOut{0%{opacity:1}to{opacity:0}}@keyframes astroFadeIn{0%{opacity:0;mix-blend-mode:plus-lighter}to{opacity:1;mix-blend-mode:plus-lighter}}@keyframes astroFadeOut{0%{opacity:1;mix-blend-mode:plus-lighter}to{opacity:0;mix-blend-mode:plus-lighter}}@keyframes astroSlideFromRight{0%{transform:translate(100%)}}@keyframes astroSlideFromLeft{0%{transform:translate(-100%)}}@keyframes astroSlideToRight{to{transform:translate(100%)}}@keyframes astroSlideToLeft{to{transform:translate(-100%)}}@media(prefers-reduced-motion){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}[data-astro-transition-scope]{animation:none!important}}
+</style><style>[data-astro-transition-scope="astro-36ssibgs-1"] { view-transition-name: redis; }@layer astro { ::view-transition-old(redis) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(redis) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(redis) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(redis) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-2"] { view-transition-name: \4E8B\4EF6\5FAA\73AF; }@layer astro { ::view-transition-old(\4E8B\4EF6\5FAA\73AF) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\4E8B\4EF6\5FAA\73AF) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\4E8B\4EF6\5FAA\73AF) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\4E8B\4EF6\5FAA\73AF) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-3"] { view-transition-name: \6570\636E\7ED3\6784; }@layer astro { ::view-transition-old(\6570\636E\7ED3\6784) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\6570\636E\7ED3\6784) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\6570\636E\7ED3\6784) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\6570\636E\7ED3\6784) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-4"] { view-transition-name: \5185\5B58\7F16\7801; }@layer astro { ::view-transition-old(\5185\5B58\7F16\7801) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\5185\5B58\7F16\7801) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\5185\5B58\7F16\7801) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\5185\5B58\7F16\7801) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-5"] { view-transition-name: \6027\80FD\4F18\5316; }@layer astro { ::view-transition-old(\6027\80FD\4F18\5316) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\6027\80FD\4F18\5316) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\6027\80FD\4F18\5316) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\6027\80FD\4F18\5316) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-6"] { view-transition-name: \590D\4E60; }@layer astro { ::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style></head> <body class="bg-background font-app text-foreground selection:bg-accent/75 selection:text-accent-foreground flex min-h-svh flex-col">    <a id="skip-to-content" href="#main-content" class="bg-background text-accent absolute inset-s-16 -top-full z-50 px-3 py-2 backdrop-blur-lg transition-all focus:top-4"> 跳转到正文 </a> <header class="app-layout flex flex-col items-center justify-between sm:flex-row"> <div class="border-border bg-background relative flex w-full items-baseline justify-between border-b py-4 sm:items-center sm:py-6"> <a href="/" class="absolute py-1 text-xl leading-8 font-semibold whitespace-nowrap sm:static sm:my-auto sm:text-2xl sm:leading-none"> 开发与阅读 </a> <nav id="nav-menu" class="flex w-full flex-col items-center sm:ms-2 sm:flex-row sm:justify-end sm:space-x-4 sm:py-0"> <button id="menu-btn" class="focus-outline self-end p-2 sm:hidden" aria-label="打开菜单" aria-expanded="false" aria-controls="menu-items" data-label-open="打开菜单" data-label-close="关闭菜单"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden" viewBox="0 0 24 24" id="close-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M18 6 6 18M6 6l12 12" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="icon icon-tabler icons-tabler-outline icon-tabler-menu-deep" viewBox="0 0 24 24" id="menu-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 6h16M7 12h13M10 18h10" /></svg> </button> <ul id="menu-items" class="[&>li>a]:hover:text-accent mt-4 hidden w-44 grid-cols-2 place-content-center gap-2 sm:mt-0 sm:flex sm:w-auto sm:gap-x-5 sm:gap-y-0 sm:[&>li]:h-8 [&>li>a]:block [&>li>a]:px-4 [&>li>a]:py-3 [&>li>a]:text-center [&>li>a]:font-medium sm:[&>li>a]:px-2 sm:[&>li>a]:py-1"> <li class="col-span-2"> <a href="/posts/" class="active-nav"> 文章 </a> </li> <li class="col-span-2"> <a href="/categories/">
+栏目
+</a> </li> <li class="col-span-2"> <a href="/about/"> 关于 </a> </li> <li class="col-span-2"> <a href="/archives/" title="归档" aria-label="归档" class="group inline-flex items-center gap-1 hover:text-accent focus-outline flex size-full justify-center p-3 sm:relative sm:size-8 sm:p-0">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden sm:absolute sm:top-1/2 sm:left-1/2 sm:block sm:size-6 sm:-translate-x-1/2 sm:-translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v0a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4" /></svg> <span class="sm:sr-only">归档</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <a href="/search/" title="搜索" aria-label="搜索" class="group inline-flex items-center gap-1 hover:text-accent focus-outline relative size-8">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-1/2 left-1/2 size-6 -translate-x-1/2 -translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M21 21l-6-6" /></svg> <span class="sr-only">搜索</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <button id="theme-btn" class="focus-outline hover:[&>svg]:stroke-accent relative size-12 p-4 sm:size-8" title="切换深浅色" aria-label="auto" aria-live="polite"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 3h.393a7.5 7.5 0 0 0 7.92 12.446A9 9 0 1 1 12 2.992z" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M14.828 14.828a4 4 0 1 0-5.656-5.656 4 4 0 0 0 5.656 5.656M6.343 17.657l-1.414 1.414M6.343 6.343 4.929 4.929M17.657 6.343l1.414-1.414M17.657 17.657l1.414 1.414M4 12H2M12 4V2M20 12h2M12 20v2" /></svg> </button> </li> </ul> </nav> </div> </header> <script type="module">function c(){const e=document.querySelector("#menu-btn"),t=document.querySelector("#menu-items"),n=document.querySelector("#menu-icon"),s=document.querySelector("#close-icon");if(!e||!t||!n||!s)return;const a=e.dataset.labelOpen??"Open menu",l=e.dataset.labelClose??"Close menu";e.addEventListener("click",()=>{const o=e.getAttribute("aria-expanded")==="true";e.setAttribute("aria-expanded",o?"false":"true"),e.setAttribute("aria-label",o?a:l),t.classList.toggle("hidden"),t.classList.toggle("grid"),n.classList.toggle("hidden"),s.classList.toggle("hidden")})}c();document.addEventListener("astro:after-swap",c);</script> <div class="app-layout flex items-center justify-start"><a id="back-button" href="/" class="group inline-flex items-center gap-1 hover:text-accent focus-outline hover:text-foreground/75 -ms-2 mt-8 mb-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="m15 6-6 6 6 6" /></svg><span>返回列表</span> </a></div><script type="module">function o(){const t=document.querySelector("#back-button"),e=sessionStorage.getItem("backUrl");e&&t&&(t.href=e)}document.addEventListener("astro:page-load",o);o();</script> <main id="main-content" class="app-layout" data-pagefind-body> <a href="/categories/go/" class="text-accent mb-4 block w-fit text-sm font-medium" data-pagefind-filter="栏目"> Go </a>  <h1 style="view-transition-name:u004eceu004e00u006761-get-u005230u005927-key-u006cbbu007406u00ff1a-redis-8-4-u004e8bu004ef6u005faau0073afu004e0eu005185u005b58u007f16u007801" class="text-foreground inline-block text-2xl leading-snug font-bold sm:text-3xl"> 从一条 GET 到大 Key 治理：Redis 8.4 事件循环与内存编码 </h1> <div class="my-2 flex items-center gap-2"> <div class="text-muted-foreground flex items-center gap-x-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 min-w-5.5" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM16 3v4M8 3v4M4 11h16M7 14h.013M10.01 14h.005M13.01 14h.005M16.015 14h.005M13.015 17h.005M7.01 17h.005M10.01 17h.005" /></svg>  <time class="text-sm sm:text-base" datetime="2026-12-08T03:00:00.000Z"> 2026 年 12 月 8 日 </time> </div> <span aria-hidden="true" class="text-muted-foreground max-sm:hidden hidden">
+|
+</span>  </div> <article id="article" class="mt-8 w-full app-prose max-w-app prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)"> <p>用 Go 写后端时，Redis 往往是最省心的一层：<code>rdb.Get(ctx, key)</code> 几百微秒就能返回，好像天生就快。直到线上真的撞上几个怪现象——<code>SLOWLOG</code> 明明是空的，客户端超时却一片飘红；购物车只是多存了几个商品标题，内存突然翻了六七倍；删一个大 Hash 时，整台实例瞬间卡顿几十毫秒——才发现光背“Redis 单线程所以快”根本不够排查真实事故。</p>
+<p>本文沿着电商秒杀场景里的库存与订单缓存，把 Redis 单机内核拆成<strong>事件循环</strong>与<strong>内存编码</strong>两条主线。文中的所有实测输出与源码锚点，均基于 <strong>Redis 8.4.2</strong>（Linux 容器 <code>epoll</code> 实例 + 本地源码编译 <code>kqueue</code> 实例）核对验证。</p>
+<h2 id="目录">目录</h2>
+<p></p><details><summary>展开文章目录</summary><p></p>
+<ul>
+<li><a href="#%E5%8D%95%E7%BA%BF%E7%A8%8B%E5%88%B0%E5%BA%95%E7%AE%A1%E5%93%AA%E4%B8%80%E6%AE%B5%E6%89%A7%E8%A1%8C-vs-%E4%BC%A0%E8%BE%93">“单线程”到底管哪一段？执行 vs 传输</a></li>
+<li><a href="#%E4%BA%8B%E4%BB%B6%E5%BE%AA%E7%8E%AF%E4%B8%80%E5%9C%88%E4%B8%8E-io-threads-%E7%9A%84%E7%9C%9F%E5%AE%9E%E8%BE%B9%E7%95%8C">事件循环一圈与 <code>io-threads</code> 的真实边界</a>
+<ul>
+<li><a href="#%E6%89%93%E5%BC%80-io-threads-%E5%88%B0%E5%BA%95%E5%8A%A0%E9%80%9F%E4%BA%86%E5%93%AA%E4%B8%80%E6%AE%B5">打开 <code>io-threads</code> 到底加速了哪一段？</a></li>
+<li><a href="#%E6%85%A2%E5%BB%B6%E8%BF%9F%E5%AE%9A%E4%BD%8D%E5%B7%A5%E5%85%B7%E7%AE%B1">慢延迟定位工具箱</a></li>
+</ul>
+</li>
+<li><a href="#%E4%B8%80%E4%B8%AA-kv-%E7%9A%84%E7%89%A9%E7%90%86%E6%88%90%E6%9C%AC16-%E5%AD%97%E8%8A%82%E5%AF%B9%E8%B1%A1%E5%A4%B4%E4%B8%8E-84-kvobj">一个 KV 的物理成本：16 字节对象头与 8.4 <code>kvobj</code></a>
+<ul>
+<li><a href="#%E5%85%88%E7%9C%8B-16-%E5%AD%97%E8%8A%82%E7%9A%84-redisobject-%E6%8E%92%E5%B8%83">先看 16 字节的 <code>redisObject</code> 排布</a></li>
+<li><a href="#redis-84-%E7%9A%84-kvobj-%E4%B8%8E-string-%E5%8F%98%E8%BA%AB%E7%BA%BF">Redis 8.4 的 <code>kvobj</code> 与 String 变身线</a></li>
+</ul>
+</li>
+<li><a href="#dict-%E6%B8%90%E8%BF%9B%E5%BC%8F-rehash-%E4%B8%8E-bgsave-%E9%81%BF%E8%AE%A9"><code>dict</code> 渐进式 rehash 与 <code>BGSAVE</code> 避让</a>
+<ul>
+<li><a href="#%E6%89%A9%E5%AE%B9%E7%9A%84%E4%B8%A4%E9%81%93%E9%97%A8%E6%A7%9B11-vs-41">扩容的两道门槛（1:1 vs 4:1）</a></li>
+</ul>
+</li>
+<li><a href="#%E9%9B%86%E5%90%88%E7%B1%BB%E5%9E%8B%E9%80%89%E5%9E%8B%E5%8F%98%E8%BA%AB%E7%BA%BF%E4%B8%8E%E8%B7%B3%E8%A1%A8skiplist">集合类型选型、变身线与跳表（<code>skiplist</code>）</a>
+<ul>
+<li><a href="#%E4%B8%BA%E4%BB%80%E4%B9%88-zset-%E6%AF%94-set-%E8%B4%B5%E4%B8%80%E5%80%8D%E6%8B%86%E5%BC%80%E7%9C%8B%E8%B7%B3%E8%A1%A8">为什么 <code>ZSet</code> 比 <code>Set</code> 贵一倍？拆开看跳表</a></li>
+</ul>
+</li>
+<li><a href="#%E5%A4%A7-key-%E6%B2%BB%E7%90%86%E4%B8%8E%E5%B7%A5%E5%85%B7%E9%93%BE%E4%B8%BA%E4%BB%80%E4%B9%88-unlink-%E6%95%91%E4%B8%8D%E4%BA%86%E5%A4%A7-string">大 Key 治理与工具链：为什么 <code>UNLINK</code> 救不了大 String？</a>
+<ul>
+<li><a href="#%E7%BA%BF%E4%B8%8A%E6%8E%92%E6%9F%A5%E4%B8%8E%E6%B2%BB%E7%90%86%E6%B8%85%E5%8D%95">线上排查与治理清单</a></li>
+</ul>
+</li>
+</ul>
+<p></p></details><p></p>
+<h2 id="单线程到底管哪一段执行-vs-传输">“单线程”到底管哪一段？执行 vs 传输</h2>
+<p>先看一个反直觉的实验：往 Redis 里塞一个 <code>32 MiB</code> 的大 value，用一个极慢的客户端去 <code>GET</code> 它，同时另一个进程不停地发 <code>PING</code> 探测主线程延迟。</p>
+<p>很多人会猜：主线程被这个慢客户端拖住了，<code>PING</code> 肯定卡死；或者就算没卡死，慢日志 <code>SLOWLOG</code> 里也该记上一笔几十秒的慢查询。实测结果却完全相反：</p>
+<ul>
+<li><strong>命令执行时间</strong>：首次 <code>GET 32MiB</code> 执行耗时 <code>2701 µs</code>（主要花在大块分配缺页），热身后降到 <strong><code>~630 µs</code></strong>。当 <code>slowlog-log-slower-than = 1000 µs</code> 时，热身后的 <code>GET</code> <strong>根本不进 <code>SLOWLOG</code></strong>。</li>
+<li><strong>回复传输时间</strong>：慢客户端滴灌接收整整花了 <strong><code>104 s</code></strong>，期间 <code>CLIENT LIST</code> 显示该连接的 <code>omem</code>（输出缓冲区）稳稳挂在 <strong><code>33,570,840 B</code></strong>（约 32 MiB），持续 103 秒后才悬崖式归零；而与此同时，旁路 <code>PING</code> 延迟始终保持在几毫秒内，主线程完全没有停摆。</li>
+</ul>
+<p>把这两组现象拆开，就得到了 Redis 事件模型最关键的边界：</p>
+<ol>
+<li><strong>“单线程”指命令执行串行，不是死等网络收发</strong>。容器内 Redis 8.4.2 默认共有 4 个线程：1 个主线程（事件循环 + 命令执行）+ 3 个 <code>bio</code> 后台线程（<code>bio_close_file</code>、<code>bio_aof</code>、<code>bio_lazy_free</code>）。</li>
+<li><strong><code>SLOWLOG</code> 只记录 <code>call()</code> 里命令执行的窗口</strong>，既不算排队时间，也不算网络把回复传给客户端的时间。</li>
+<li><strong>写事件的订阅纪律</strong>：当主线程一次 <code>write()</code> 发不完 32 MiB 时，它不会原地死等，而是把剩余字节留在客户端输出缓冲里，给这个 socket 临时挂上<strong>可写事件</strong>（<code>installClientWriteHandler</code>），然后转身继续接别的请求；等下次事件循环内核通知 socket 有空位了再续写，<strong>写完立刻摘掉可写事件</strong>（<code>networking.c:2289</code> 的 <code>connSetWriteHandler(c->conn, NULL)</code>）。</li>
+</ol>
+<blockquote><p><strong>为什么可写事件必须发完即摘，而可读事件常驻？</strong><br>
+因为对操作系统来说，“socket 可写”的判据是<strong>发送缓冲区有空位</strong>——空闲连接缓冲区全空，永远处于“可写”状态。我们曾故意注释掉 <code>networking.c:2289</code> 重编 Redis 实测：客户端收完 32 MiB 后保持空闲不断连，Redis CPU 立刻从 <code>0%</code> 飙到 <strong><code>100%</code></strong> 空转 8 秒，断开连接瞬间归零。<strong>可读 = 常驻订阅，可写 = 临时订阅（有货才挂、发完即摘）</strong>。</p></blockquote>
+<h2 id="事件循环一圈与-io-threads-的真实边界">事件循环一圈与 <code>io-threads</code> 的真实边界</h2>
+<p>Redis 主线程本质上就是一个死循环 <code>aeMain</code>（<code>server.c:7804</code>），每一圈调用 <code>aeProcessEvents</code>（<code>ae.c:360-468</code>）严格走完六段：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>1. beforesleep  -> 把本轮待写回复尝试发出去、刷 AOF 缓冲、执行快周期过期清理</span></span>
+<span class="line"><span>2. 算睡眠上限    -> usUntilEarliestTimer 算出离最近定时任务还有多久（防止睡过头）</span></span>
+<span class="line"><span>3. aeApiPoll    -> 调用 epoll_wait / kevent 阻塞等就绪的 socket 事件</span></span>
+<span class="line"><span>4. aftersleep   -> 醒来后的收尾钩子</span></span>
+<span class="line"><span>5. 派发文件事件  -> 默认先读后写（带 AE_BARRIER 标志时反转为先写后读，确保如 fsync 后再回包）</span></span>
+<span class="line"><span>6. 时间事件      -> processTimeEvents 执行周期任务 serverCron（默认 hz=10，每秒 10 次）</span></span></code></pre>
+<p>在 <code>hz = 10</code> 空载下实测 <code>instantaneous_eventloop_cycles_per_sec ≈ 10</code>（主线程被 <code>serverCron</code> 闹钟钳住，没事就睡）；压测 20 万条 <code>GET</code> 时只跑了 13.4 万圈（平均每圈批处理约 1.5 条命令）。</p>
+<h3 id="打开-io-threads-到底加速了哪一段">打开 <code>io-threads</code> 到底加速了哪一段？</h3>
+<p>Redis 6.0 引入多线程 IO，到了 8.4.2 里 <code>io-threads-do-reads</code> 已废弃（<code>config.c:437</code>），直接由不可变参数 <code>io-threads</code> 统一控制，且每个 IO 线程有独立的 <code>IOThreadMain</code> 事件循环（<code>iothread.c:712-721</code>），负责连接的<strong>网络读、RESP 协议解析与回复写回</strong>。</p>
+<p>我们在 <code>io-threads = 1</code> 与 <code>io-threads = 4</code> 下做了两组对照实测：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>实验负载</th><th><code>io-threads = 1</code></th><th><code>io-threads = 4</code></th><th>结论</th></tr></thead><tbody><tr><td>8 并发执行耗时 <code>38.4 ms</code> 的 Lua <code>EVAL</code>，旁路探测 <code>PING</code></td><td>—</td><td><code>PING max = 38.6 ms</code></td><td><strong>命令执行依然在主线程串行</strong>，慢命令照样卡死全队列</td></tr><tr><td>15 并发 <code>GET 32MiB</code> 大值读</td><td>平均 <code>8.0 ms</code> / max <code>12.9 ms</code></td><td>平均 <strong><code>4.4 ms</code></strong> / max <strong><code>8.1 ms</code></strong></td><td><strong>网络收发与协议解析真正并行</strong>，IO 密集型大包收益显著</td></tr></tbody></table>
+<h3 id="慢延迟定位工具箱">慢延迟定位工具箱</h3>
+<p>线上延迟毛刺时，把三个工具各司其职串成排查顺序，避免被“空 <code>SLOWLOG</code>”骗过去：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>工具 / 命令</th><th>观察窗口</th><th>实战注意点（Redis 8.4.2）</th></tr></thead><tbody><tr><td><code>SLOWLOG GET</code></td><td><strong>命令执行本身</strong>（<code>call()</code> 内部）</td><td>不包含网络传输、排队与后台阻塞；<code>SLOWLOG</code> 空不代表没慢</td></tr><tr><td><code>LATENCY LATEST</code> / <code>HISTOGRAM</code></td><td><strong>执行窗口外的内核/后台事件</strong>（<code>fork</code>、AOF <code>fsync</code>、慢命令等）</td><td><code>latency-monitor-threshold</code> 默认为 <strong><code>0</code>（关闭）</strong>，线上需手动设阈值（如 <code>10</code> ms）才会记录</td></tr><tr><td><code>redis-cli --intrinsic-latency 3</code></td><td><strong>宿主机 OS 调度噪声地板</strong></td><td>8.x 已从 <code>redis-server</code> 挪到 <code>redis-cli</code>；本机实测平均 <code>0.67 µs</code>、最大 <code>18 µs</code>，远超此值的抖动都不是系统噪声</td></tr></tbody></table>
+<h2 id="一个-kv-的物理成本16-字节对象头与-84-kvobj">一个 KV 的物理成本：16 字节对象头与 8.4 <code>kvobj</code></h2>
+<p>搞清执行模型后，看内存。很多旧博客说“Redis 里存一个简单 KV 要占 60~100 字节”，但在 Redis 8.4.2 里直接跑实验，账单已经变了。</p>
+<h3 id="先看-16-字节的-redisobject-排布">先看 16 字节的 <code>redisObject</code> 排布</h3>
+<p>Redis 里每个值对象都有一个严丝合缝的 <strong>16 字节（128 bit）</strong> 头部（<code>server.h:1057-1068</code>）：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>|&#x3C;-------------- 第 0~3 字节 (32 bit) -------------->|</span></span>
+<span class="line"><span>+--------+------------+------------------------------+</span></span>
+<span class="line"><span>| type   | encoding   |            lru               |</span></span>
+<span class="line"><span>| 4 bit  |   4 bit    |           24 bit             |</span></span>
+<span class="line"><span>+--------+------------+------------------------------+</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>|&#x3C;-------------- 第 4~7 字节 (32 bit) -------------->|</span></span>
+<span class="line"><span>+---+----+-------------------------------------------+</span></span>
+<span class="line"><span>| k | ex |                 refcount                  |</span></span>
+<span class="line"><span>| 1 | 1  |                  30 bit                   |</span></span>
+<span class="line"><span>+---+----+-------------------------------------------+</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>|&#x3C;------------- 第 8~15 字节 (64 bit) -------------->|</span></span>
+<span class="line"><span>+----------------------------------------------------+</span></span>
+<span class="line"><span>|                       ptr                          |</span></span>
+<span class="line"><span>|                64 bit (8 字节指针)                   |</span></span>
+<span class="line"><span>+----------------------------------------------------+</span></span></code></pre>
+<ul>
+<li><code>type</code>（4 bit）+ <code>encoding</code>（4 bit）：逻辑类型与底层编码（<code>OBJECT ENCODING</code> 读的就是它）。</li>
+<li><code>lru</code>（24 bit）：供 LRU / LFU 淘汰复用（下一篇展开位运算细节）。</li>
+<li><code>iskvobj</code>（1 bit）+ <code>expirable</code>（1 bit）：<strong>8.x 从原本 32 bit 的 <code>refcount</code> 里抠出 2 bit</strong>——<code>expirable = 0</code> 时，查 key 连过期表都不用去查；<code>iskvobj = 1</code> 表示这个对象把 key 本身也焊在了同一块内存里。</li>
+<li><code>ptr</code>（8 字节）：指向底层数据；当编码是 <code>int</code> 时，<strong>整数直接塞进这 8 字节</strong>，零额外内存分配。</li>
+</ul>
+<h3 id="redis-84-的-kvobj-与-string-变身线">Redis 8.4 的 <code>kvobj</code> 与 String 变身线</h3>
+<p>本地实测写入 100 万条 <code>SET user:&#x3C;i> &#x3C;i></code>（整数值），总内存增量 <code>46,101,520 B</code>（约 <strong><code>46.1 B/key</code></strong>）；若把值改成字符串 <code>x&#x3C;i></code>，总内存增量涨到 <code>62,076,336 B</code>（多出 <strong><code>+16 B/key</code></strong>）。</p>
+<p>原因就在 Redis 8.4 引入的 <strong><code>kvobj</code></strong>（<code>server.h:75-90</code>、<code>db.c:380</code>）：键空间不再分别给 key、value 和 <code>dictEntry</code> 做三次零散 <code>malloc</code>，而是把 <code>[16B 对象头 | 1B 长度头 | key SDS | 内嵌值]</code> 焊成一块连续内存（约 24<del>32 B），加上哈希表桶位摊销（约 8</del>14 B），正好对平 <code>46 B/key</code>。</p>
+<p>String 本身还有三条编码边界（<code>object.c:201-209, 330</code>）：</p>
+<ul>
+<li><strong><code>int</code></strong>：64 位有符号整数，直接塞进 <code>ptr</code>。</li>
+<li><strong><code>embstr</code></strong>：长度 <strong><code>≤ 44 字节</code></strong> 的短字符串，对象头与 SDS 紧挨在同一块内存里，只分配一次。</li>
+<li><strong><code>raw</code></strong>：长度 <strong><code>> 44 字节</code></strong>，对象头和 SDS 分开两次分配。</li>
+<li><strong>容易踩的坑</strong>：<code>embstr</code> 视为只读，哪怕只有 10 字节，只要执行 <code>APPEND</code> 就会立刻转成 <code>raw</code>；<code>int</code> 值执行 <code>APPEND</code> 同样直接变 <code>raw</code>（不会变 <code>embstr</code>）。底层 SDS 扩容规则是：<code>&#x3C; 1 MiB</code> 每次翻倍，<code>≥ 1 MiB</code> 每次只多预分配 <code>1 MiB</code>（<code>SDS_MAX_PREALLOC</code>，<code>sds.c:264, 280-284</code>）——这和 Go slice 大容量趋缓扩容异曲同工，对大 String 频繁 <code>APPEND</code> 会触发反复拷贝。</li>
+</ul>
+<h2 id="dict-渐进式-rehash-与-bgsave-避让"><code>dict</code> 渐进式 rehash 与 <code>BGSAVE</code> 避让</h2>
+<p>Redis 的整个键空间以及变大后的 Hash / Set，底层都是哈希表 <strong><code>dict</code></strong>。当元素越来越多，哈希冲突拉长链表，就需要把桶数组翻倍扩容（比如 4 格扩成 8 格）。</p>
+<p>如果 100 万个 key 在一次写命令里一次性搬完，主线程会卡顿几十毫秒。Redis 的解法是<strong>渐进式 rehash</strong>（<code>dict.c:1740-1775</code>）：</p>
+<ol>
+<li><strong>双表并存</strong>：扩容时先申请新表 <code>ht[1]</code>，维护一个搬家游标 <code>rehashidx = 0</code>。</li>
+<li><strong>每次命令顺手搬一桶</strong>：此后每来一次读写命令（或后台定时任务），先推进 <code>rehashidx</code> 顺手把 <code>ht[0]</code> 里的一个非空桶搬到 <code>ht[1]</code>，再执行本次命令。我们实测在 37 万条数据 rehash 期间，旁路 <code>PING</code> 最大延迟仅 <strong><code>0.114 ms</code></strong>，业务完全无感。</li>
+<li><strong>搬家期间的路由铁律</strong>：
+<ul>
+<li><strong>查找 / 删除 / 修改</strong>：先查 <code>ht[0]</code>（跳过 <code>&#x3C; rehashidx</code> 已搬空的桶），没找到再查 <code>ht[1]</code>。</li>
+<li><strong>新增写入</strong>：<strong>一律直接写进新表 <code>ht[1]</code></strong>，保证旧表只减不增，早晚搬空。</li>
+</ul>
+</li>
+</ol>
+<h3 id="扩容的两道门槛11-vs-41">扩容的两道门槛（1:1 vs 4:1）</h3>
+<p>用 <code>DEBUG HTSTATS</code> 实测可以清晰看到 <code>dict</code> 的触发阶梯（<code>1024@999 → 2048 → ... → 1048576@999999</code>）：</p>
+<ul>
+<li><strong>常规状态</strong>：负载因子达到 <strong><code>1:1</code></strong>（元素数 ≥ 桶数）即触发扩容。</li>
+<li><strong>后台有 <code>BGSAVE</code> / AOF 重写子进程时（<code>AVOID</code> 模式）</strong>：扩容门槛立刻拉高到 <strong><code>4:1</code></strong>（<code>dict.c:45</code>，旧版 6/7 为 <code>5:1</code>）。原因很简单：子进程与父进程靠操作系统的**写时复制（CoW）**共享内存页，如果此时大规模 rehash 摸遍全库内存页，会瞬间把物理内存复制翻倍引发 OOM。</li>
+</ul>
+<h2 id="集合类型选型变身线与跳表skiplist">集合类型选型、变身线与跳表（<code>skiplist</code>）</h2>
+<p>电商业务里同一份数据选错类型，或者不小心撞破紧凑编码阈值，内存能差出好几倍。以下是 Redis 8.4.2 实测的默认变身线与真实内存账单：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>逻辑类型</th><th>紧凑编码（省内存）</th><th>变身阈值（默认配置）</th><th>散列编码（功能全/占内存）</th><th>实测变身跳涨</th></tr></thead><tbody><tr><td><strong>Hash</strong></td><td><code>listpack</code></td><td>元素 <code>> 512</code> <strong>或</strong> 任一 field/value <code>> 64 B</code></td><td><code>hashtable</code></td><td>60 条购物车单值超 64 B：<code>450 B → 3257 B</code>（<strong>×7.2 倍</strong>）</td></tr><tr><td><strong>Set</strong></td><td><code>intset</code>（纯整数）<br><code>listpack</code>（含字符串）</td><td><code>intset > 512</code> 条<br><code>listpack > 128</code> 条或值 <code>> 64 B</code></td><td><code>hashtable</code></td><td>200 纯数字 <code>intset</code> 仅 <code>439 B</code>；字符串第 129 个变 <code>hashtable</code>：<code>958 B → 6159 B</code>（<strong>×6.4 倍</strong>）</td></tr><tr><td><strong>List</strong></td><td><code>listpack</code>（单块）</td><td>按<strong>单块字节</strong>（<code>list-max-listpack-size -2 = 8 KB</code>）</td><td><code>quicklist</code>（多块 <code>listpack</code> 串成链表）</td><td>5 条 <code>57 B</code>；5000 条 <code>34 KB</code></td></tr><tr><td><strong>ZSet</strong></td><td><code>listpack</code></td><td>元素 <code>> 128</code> <strong>或</strong> 任一成员 <code>> 64 B</code></td><td><code>dict</code> + <strong><code>skiplist</code></strong></td><td>同样 5000 成员：List <code>30 KB</code> vs Set <code>235 KB</code> vs ZSet <strong><code>502 KB</code></strong></td></tr></tbody></table>
+<blockquote><p><strong>关键坑点</strong>：以购物车 <code>cart:user:{uid}</code> 为例，原本 60 个商品只存数量（<code>≤ 64 B</code>），整个 Hash 挤在一块连续内存 <code>listpack</code> 里；哪怕<strong>只有 1 个商品</strong>的值改成 120 字节的 JSON，整个 Hash 60 条记录就会<strong>集体从 <code>listpack</code> 变身成 <code>hashtable</code></strong>，瞬间多出大量节点与指针开销，内存暴涨 6~7 倍。</p></blockquote>
+<h3 id="为什么-zset-比-set-贵一倍拆开看跳表">为什么 <code>ZSet</code> 比 <code>Set</code> 贵一倍？拆开看跳表</h3>
+<p>同样 5000 个成员，实测 <code>Set</code> 占 <code>234,507 B</code>，<code>ZSet</code> 占 <code>502,059 B</code>——多出来的 <strong><code>~53.5 B/条</code></strong> 全部花在了**跳表（skiplist）**上。</p>
+<p><code>ZSet</code> 变身成 <code>skiplist</code> 编码后，底层同时维护两套结构（共享同一份成员字符串）：</p>
+<ul>
+<li><strong><code>dict</code></strong>：存 <code>member → score</code>，专治按名字查分数（<code>ZSCORE</code> 直接 <strong>$O(1)$</strong>，根本不进跳表）。</li>
+<li><strong><code>skiplist</code></strong>：按 <code>(score, member)</code> 有序串联，专治区间查询（<code>ZRANGEBYSCORE</code>）和排名计算（<code>ZRANK</code>）。</li>
+</ul>
+<p>跳表的本质是在有序链表上架几层“高架桥”，每根向前的指针顺手记着跨度 <strong><code>span</code></strong>（这一跳跨过了底层几个节点）：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>L3: head ----------------(4)----------------> [40] ----------------(4)----------------> NULL</span></span>
+<span class="line"><span>L2: head -------(2)-------> [20] -----(2)---> [40] -----(2)---> [60] -------(2)-------> NULL</span></span>
+<span class="line"><span>L1: head -(1)-> [10] -(1)-> [20] -(1)-> [30] -(1)-> [40] -(1)-> [50] -(1)-> [60] -(1)-> [70] -(1)-> [80] -> NULL</span></span></code></pre>
+<ul>
+<li><strong>查 <code>70</code></strong>：从最高层 <code>L3</code> 往右看，没超过就跳、超过或到头就往下掉一层——<code>head → 40 → 60 → 70</code>，3 步命中（$O(\log N)$）。</li>
+<li><strong>查区间 <code>30~60</code></strong>：跳到 <code>30</code> 后，在最底层 L1 顺着链表横扫到底，比平衡树中序遍历更简单、局部性更好。</li>
+<li><strong>查排名 <code>ZRANK 70</code></strong>：先去 <code>dict</code> $O(1)$ 拿 <code>score</code>，再走跳表找 <code>(score, member)</code>，沿途把走过的箭头 <code>span</code> 累加（<code>4 + 2 + 1 = 7</code>）就顺手算出排名。</li>
+<li><strong>不用旋转的秘诀</strong>：插入新节点时靠掷骰子定层数——保底 1 层，每次以 <strong><code>ZSKIPLIST_P = 0.25</code></strong>（1/4 概率）往上加 1 层，封顶 <strong><code>32</code> 层</strong>（<code>server.h:623-624</code>、<code>t_zset.c:129</code>）。统计上平均每个节点仅 <strong><code>4/3 ≈ 1.33</code> 层</strong>，省指针又免去了红黑树的左旋右旋。</li>
+</ul>
+<blockquote><p><strong>选型结论</strong>：只需要去重就用 <code>Set</code>，需要改单条属性就用 <code>Hash</code>，只有真需要<strong>按分数排序 / 区间翻页 / 算排名</strong>时才上 <code>ZSet</code>——否则就是白交一倍的“跳表塔钱”。</p></blockquote>
+<h2 id="大-key-治理与工具链为什么-unlink-救不了大-string">大 Key 治理与工具链：为什么 <code>UNLINK</code> 救不了大 String？</h2>
+<p>行业通常把 <strong>String > 10 KB（> 1 MB 必治）</strong> 或 <strong>集合元素 > 5,000 ~ 10,000（总内存 > 10 MB）</strong> 归为大 Key。</p>
+<p>我们在容器 <code>redis:8.4.2</code> 里造了两个典型大 Key——一天 20 万笔订单塞成的 Hash（<code>16.3 MiB</code>）和一张整页活动 HTML 的 String（<code>10 MiB</code>）——实测 <code>DEL</code> 与 <code>UNLINK</code> 耗时：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>测试对象</th><th align="right"><code>MEMORY USAGE</code></th><th align="right"><code>DEL</code> 耗时</th><th align="right"><code>UNLINK</code> 耗时</th></tr></thead><tbody><tr><td>20 万 field Hash（<code>order:daily:*</code>）</td><td align="right"><code>16.3 MiB</code></td><td align="right"><strong><code>41.28 ms</code></strong></td><td align="right"><strong><code>0.28 ms</code></strong></td></tr><tr><td>10 MiB String（<code>activity:banner:*</code>）</td><td align="right"><code>10.5 MiB</code></td><td align="right"><strong><code>0.48 ms</code></strong></td><td align="right"><strong><code>0.43 ms</code></strong></td></tr></tbody></table>
+<p>这组对照直接揭穿了一个常见误区：</p>
+<ol>
+<li><strong>大集合的头号杀手是删除/过期卡主线程</strong>：20 万 field 的 Hash 底层有 20 万个散落节点，<code>DEL</code> 要在主线程里逐个 <code>free()</code>，直接硬卡 <strong>41 ms</strong>（单线程 5 万 QPS 下后面约 2000 个正常请求全部排队）。改用 <code>UNLINK</code> 后主线程只摘掉键名，把 20 万次 <code>free()</code> 扔给 <code>bio_lazy_free</code> 后台线程，耗时骤降到 <strong>0.28 ms</strong>。</li>
+<li><strong>为什么 <code>UNLINK</code> 10 MiB String 没变快？</strong> 核对 <code>lazyfreeGetFreeEffort</code>（<code>lazyfree.c:129-196</code>）：Redis 计算的“释放工作量”不是字节数，而是<strong>散落内存块数量</strong>。String、<code>listpack</code>、<code>intset</code> 都是一整块连续内存，释放只需 1 次 <code>free()</code>，返回值恒为 <code>1</code>；只有工作量 <strong><code>> LAZYFREE_THRESHOLD (64)</code></strong> 才会投递给后台线程。<strong>大 String 真正的杀伤不在删，而在高并发 <code>GET</code> 打满网卡带宽、拖爆客户端输出缓冲 <code>omem</code></strong>（呼应开头的 32 MiB 实测）。</li>
+<li><strong>Cluster 下的第三类代价</strong>：集群按单个 key 算槽位，大 Key 无法拆散会造成单分片内存倾斜，且传统 <code>MIGRATE</code> 搬槽同步阻塞，遇到大 Key 会直接把迁移卡死。</li>
+</ol>
+<h3 id="线上排查与治理清单">线上排查与治理清单</h3>
+<ul>
+<li><strong>抓大 Key 别只信 <code>--bigkeys</code></strong>：实测 <code>--bigkeys</code> 只按<strong>元素数 / 字符串长度</strong>排序，会漏掉“只有 300 个 field 但每个 field 存 100 KB JSON（总计 30 MB）”的大 Hash；改用 <strong><code>redis-cli --memkeys -i 0.01</code></strong> 按 <code>MEMORY USAGE</code> 真实字节排序。扫描务必加 <code>-i 0.01</code> 限流且<strong>优先在从库跑</strong>；最安全的方式是离线分析从库 RDB。单查某 key 用 <code>MEMORY USAGE &#x3C;key></code>（默认抽样 <code>SAMPLES 5</code>，别对超大集合线上加 <code>SAMPLES 0</code> 全扫）。</li>
+<li><strong>治本靠拆</strong>：大集合按 <code>hash(id) % N</code> 分桶拆分（小桶还能顺便退回 <code>listpack</code> 省内存）；大 String 拆字段改 Hash，纯静态 HTML/大文件直接挪对象存储或 CDN。</li>
+<li><strong>止血靠异步释放与分批删</strong>：代码里用 <code>UNLINK</code> 替代 <code>DEL</code>；超大集合可用 <code>HSCAN</code>/<code>SSCAN</code>/<code>ZSCAN</code>（或 <code>List</code> 用 <code>LTRIM</code>）分批清理；并在配置里打开默认全为 <code>0</code>（<code>config.c:3086-3090</code>）的四个兜底开关：<code>lazyfree-lazy-expire</code>、<code>lazyfree-lazy-eviction</code>、<code>lazyfree-lazy-server-del</code>、<code>lazyfree-lazy-user-del</code>。</li>
+</ul>
+<hr>
+<p>到这里，一条请求从进事件循环、落在内存编码里、到避开大 Key 陷阱的单机全链路就彻底闭环了。下一篇我们接着往外走：看这批数据<strong>到期怎么删、内存打满怎么踢、断电会不会丢，以及多机集群下的高可用与原子性边界</strong>。</p> </article> <hr class="my-8 border-dashed">  <div id="btt-btn-container" class="fixed inset-e-4 bottom-8 z-50 md:sticky md:inset-e-auto md:float-end md:me-1 translate-y-14 opacity-0 transition duration-500"> <button data-button="back-to-top" class="group bg-background relative px-2 py-1 size-14 rounded-full shadow-xl md:h-8 md:w-fit md:rounded-md md:shadow-none md:focus-visible:rounded-none md:bg-background/35 md:bg-clip-padding md:backdrop-blur-lg"> <span id="progress-indicator" class="absolute inset-0 -z-10 block size-14 scale-110 rounded-full bg-transparent md:hidden md:h-8 md:rounded-md"></span> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block rotate-90 md:hidden" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <span class="group-hover:text-accent sr-only text-sm md:not-sr-only"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 5v14M16 9l-4-4M8 9l4-4" /></svg> 回到顶部 </span> </button> </div> <script data-astro-rerun>
+  function backToTop() {
+    const rootElement = document.documentElement;
+    const btnContainer = document.querySelector("#btt-btn-container");
+    const backToTopBtn = document.querySelector("[data-button='back-to-top']");
+    const progressIndicator = document.querySelector("#progress-indicator");
+
+    if (!rootElement || !btnContainer || !backToTopBtn || !progressIndicator)
+      return;
+
+    backToTopBtn.addEventListener("click", () => {
+      document.body.scrollTop = 0;
+      document.documentElement.scrollTop = 0;
+    });
+
+    let lastVisible = null;
+    function handleScroll() {
+      const scrollTotal = rootElement.scrollHeight - rootElement.clientHeight;
+      const scrollTop = rootElement.scrollTop;
+      const scrollPercent = Math.floor((scrollTop / scrollTotal) * 100);
+
+      progressIndicator.style.setProperty(
+        "background-image",
+        `conic-gradient(var(--accent), var(--accent) ${scrollPercent}%, transparent ${scrollPercent}%)`
+      );
+
+      const isVisible = scrollTop / scrollTotal > 0.3;
+
+      if (isVisible !== lastVisible) {
+        btnContainer.classList.toggle("opacity-100", isVisible);
+        btnContainer.classList.toggle("translate-y-0", isVisible);
+        btnContainer.classList.toggle("opacity-0", !isVisible);
+        btnContainer.classList.toggle("translate-y-14", !isVisible);
+        lastVisible = isVisible;
+      }
+    }
+
+    let ticking = false;
+    document.addEventListener("scroll", () => {
+      if (!ticking) {
+        window.requestAnimationFrame(() => {
+          handleScroll();
+          ticking = false;
+        });
+        ticking = true;
+      }
+    });
+  }
+  backToTop();
+</script> <ul class="mt-4 mb-8 flex flex-wrap gap-4 sm:my-8"> <li> <a href="/tags/redis/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-1"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Redis </a> </li><li> <a href="/tags/事件循环/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 事件循环 </a> </li><li> <a href="/tags/数据结构/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-3"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 数据结构 </a> </li><li> <a href="/tags/内存编码/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-4"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 内存编码 </a> </li><li> <a href="/tags/性能优化/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-5"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 性能优化 </a> </li><li> <a href="/tags/复习/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-6"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 复习 </a> </li> </ul>  <hr class="my-8 border-dashed"> <div data-pagefind-ignore class="my-8 grid grid-cols-1 gap-6 sm:grid-cols-2"> <a href="/posts/go/redis-eviction-persistence-and-cluster/" class="flex w-full gap-1 hover:opacity-75"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <div> <span>上一篇</span> <div class="text-accent/85 text-sm">从 TTL 到 Cluster 分片：Redis 8.4 过期淘汰、持久化与高可用</div> </div> </a> <a href="/posts/go/mysql-innodb-transactions-and-locks/" class="flex w-full justify-end gap-1 text-end hover:opacity-75 sm:col-start-2"> <div> <span>下一篇</span> <div class="text-accent/85 text-sm">从一条 UPDATE 到 InnoDB 锁：重新理解 MySQL 事务底层</div> </div> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M13 18l6-6M13 6l6 6" /></svg> </a> </div> </main> <footer class="app-layout mt-auto"> <div class="border-border flex flex-col items-center justify-between border-t py-6 sm:flex-row-reverse sm:py-4"> <div class="flex flex-wrap items-center gap-1"> <a href="https://github.com/julesChu12/blog-code" title="示例代码仓库" class="group inline-flex items-center gap-1 hover:text-accent p-2 hover:rotate-6 sm:p-1">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 scale-125 fill-transparent stroke-current stroke-2 opacity-90 group-hover:fill-transparent sm:scale-110" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" /></svg> <span class="sr-only">示例代码仓库</span>  </a> </div> <div class="my-2 flex flex-col items-center whitespace-nowrap sm:flex-row"> <span> &#169; 2026</span> <span class="hidden sm:inline">&nbsp;|&nbsp;</span> <span>保留所有权利。</span> </div> </div> </footer>   <script type="module">const c="theme",n="light",o="dark";function s(){const e=localStorage.getItem(c);return e||(window.matchMedia("(prefers-color-scheme: dark)").matches?o:n)}let t=window.__theme?.value??s();function a(){localStorage.setItem(c,t),m()}function m(){const e=document.firstElementChild;e?.setAttribute("data-theme",t),e?.classList.toggle("dark",t===o),document.querySelector("#theme-btn")?.setAttribute("aria-label",t===o?"切换至浅色":"切换至深色");const r=window.getComputedStyle(document.body).backgroundColor;document.querySelector("meta[name='theme-color']")?.setAttribute("content",r)}function d(){m(),document.querySelector("#theme-btn")?.addEventListener("click",()=>{t=t===n?o:n,a()})}d();document.addEventListener("astro:after-swap",d);document.addEventListener("astro:before-swap",e=>{const r=document.querySelector("meta[name='theme-color']")?.getAttribute("content");r&&e.newDocument.querySelector("meta[name='theme-color']")?.setAttribute("content",r)});window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",({matches:e})=>{t=e?o:n,a()});</script> </body> </html> <script data-astro-rerun>
+  function addHeadingLinks() {
+    const headings = Array.from(
+      document.querySelectorAll("h2, h3, h4, h5, h6")
+    );
+    for (const heading of headings) {
+      heading.classList.add("group");
+      const link = document.createElement("a");
+      link.className =
+        "heading-link ms-2 no-underline opacity-75 md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100";
+      link.href = "#" + heading.id;
+
+      const span = document.createElement("span");
+      span.ariaHidden = "true";
+      span.innerText = "#";
+      link.appendChild(span);
+      heading.appendChild(link);
+    }
+  }
+  addHeadingLinks();
+
+  function attachCopyButtons() {
+    const copyButtonLabel = "复制";
+    const codeBlocks = Array.from(document.querySelectorAll("pre"));
+
+    for (const codeBlock of codeBlocks) {
+      const wrapper = document.createElement("div");
+      wrapper.style.position = "relative";
+
+      const computedStyle = getComputedStyle(codeBlock);
+      const hasFileNameOffset =
+        computedStyle.getPropertyValue("--file-name-offset").trim() !== "";
+
+      const topClass = hasFileNameOffset
+        ? "top-(--file-name-offset)"
+        : "-top-3";
+
+      const copyButton = document.createElement("button");
+      copyButton.className = `copy-code absolute end-3 ${topClass} rounded bg-muted border border-muted px-2 py-1 text-xs leading-4 text-foreground font-medium`;
+      copyButton.innerHTML = copyButtonLabel;
+      codeBlock.setAttribute("tabindex", "0");
+      codeBlock.appendChild(copyButton);
+
+      codeBlock?.parentNode?.insertBefore(wrapper, codeBlock);
+      wrapper.appendChild(codeBlock);
+
+      copyButton.addEventListener("click", async () => {
+        await copyCode(codeBlock, copyButton);
+      });
+    }
+
+    async function copyCode(block, button) {
+      const code = block.querySelector("code");
+      const text = code?.innerText;
+
+      try {
+        await navigator.clipboard.writeText(text ?? "");
+        button.innerText = "已复制";
+      } catch {
+        button.innerText = "请手动复制";
+      }
+
+      setTimeout(() => {
+        button.innerText = copyButtonLabel;
+      }, 700);
+    }
+  }
+  attachCopyButtons();
+
+  /** Accessible image lightbox for article images. */
+  function initLightbox() {
+    const article = document.getElementById("article");
+    if (!article) return;
+
+    const prefersReducedMotion = () =>
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    let overlay = null;
+    let lastFocused = null;
+
+    // Defer attribute mutations so they don't push the LCP timestamp.
+    // Event listeners below use delegation and don't need the attributes to exist yet.
+    requestAnimationFrame(() => {
+      const images = Array.from(article.querySelectorAll("img"));
+      for (const image of images) {
+        if (image.closest("a")) continue;
+        image.setAttribute("role", "button");
+        image.setAttribute("tabindex", "0");
+        image.setAttribute("aria-haspopup", "dialog");
+        image.setAttribute(
+          "aria-label",
+          image.alt ? `放大图片：${image.alt}` : "放大图片"
+        );
+      }
+    });
+
+    function open(src, alt, trigger) {
+      if (overlay) return;
+      lastFocused = trigger ?? document.activeElement;
+
+      overlay = document.createElement("div");
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-label", alt ? `图片预览：${alt}` : "图片预览");
+      overlay.className =
+        "fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70 backdrop-blur-sm opacity-0 transition-opacity duration-200 motion-reduce:transition-none";
+
+      const closeButton = document.createElement("button");
+      closeButton.type = "button";
+      closeButton.setAttribute("aria-label", "关闭图片预览");
+      closeButton.className =
+        "absolute end-4 top-4 rounded p-2 text-3xl leading-none text-white";
+      closeButton.innerHTML = "&#10005;";
+      closeButton.addEventListener("click", close);
+
+      const image = document.createElement("img");
+      image.src = src;
+      image.alt = "";
+      image.className =
+        "max-h-[90dvh] max-w-[90dvw] cursor-default object-contain";
+
+      overlay.append(closeButton, image);
+      overlay.addEventListener("click", e => {
+        if (e.target === overlay && currentScale <= 1) close();
+      });
+
+      let currentScale = 1;
+      let translateX = 0;
+      let translateY = 0;
+      let initialDist = 0;
+      let initialScale = 1;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panStartTranslateX = 0;
+      let panStartTranslateY = 0;
+      let lastTapTime = 0;
+
+      function applyTransform() {
+        image.style.transform = `scale(${currentScale}) translate(${translateX}px, ${translateY}px)`;
+      }
+
+      function resetTransform() {
+        currentScale = 1;
+        translateX = 0;
+        translateY = 0;
+        image.style.transform = "";
+      }
+
+      overlay.addEventListener(
+        "touchstart",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            initialDist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            initialScale = currentScale;
+          } else if (t.length === 1) {
+            const now = Date.now();
+            if (now - lastTapTime < 300) {
+              e.preventDefault();
+              if (currentScale > 1) {
+                resetTransform();
+              } else {
+                currentScale = 2;
+                translateX = 0;
+                translateY = 0;
+                applyTransform();
+              }
+              lastTapTime = 0;
+              panStartX = t[0].clientX;
+              panStartY = t[0].clientY;
+              panStartTranslateX = translateX;
+              panStartTranslateY = translateY;
+            } else {
+              lastTapTime = now;
+              if (currentScale > 1) {
+                panStartX = t[0].clientX;
+                panStartY = t[0].clientY;
+                panStartTranslateX = translateX;
+                panStartTranslateY = translateY;
+              }
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener(
+        "touchmove",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            e.preventDefault();
+            const dist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            currentScale = Math.min(
+              4,
+              Math.max(1, initialScale * (dist / initialDist))
+            );
+            applyTransform();
+          } else if (t.length === 1) {
+            if (currentScale > 1) {
+              e.preventDefault();
+              translateX =
+                panStartTranslateX + (t[0].clientX - panStartX) / currentScale;
+              translateY =
+                panStartTranslateY + (t[0].clientY - panStartY) / currentScale;
+              const maxX = Math.max(
+                0,
+                (image.clientWidth - overlay.clientWidth / currentScale) / 2
+              );
+              const maxY = Math.max(
+                0,
+                (image.clientHeight - overlay.clientHeight / currentScale) / 2
+              );
+              translateX = Math.min(maxX, Math.max(-maxX, translateX));
+              translateY = Math.min(maxY, Math.max(-maxY, translateY));
+              applyTransform();
+            } else {
+              e.preventDefault();
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener("touchend", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      overlay.addEventListener("touchcancel", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      document.body.appendChild(overlay);
+      document.body.style.overflow = "hidden";
+      document.addEventListener("keydown", onKeyDown);
+      window.__closeLightbox = close;
+
+      requestAnimationFrame(() => overlay?.classList.add("opacity-100"));
+      closeButton.focus();
+    }
+
+    function close() {
+      if (!overlay) return;
+      const el = overlay;
+      overlay = null;
+      window.__closeLightbox = null;
+
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = "";
+      lastFocused?.focus();
+      lastFocused = null;
+
+      if (prefersReducedMotion()) {
+        el.remove();
+        return;
+      }
+      const remove = () => el.remove();
+      el.addEventListener("transitionend", remove, { once: true });
+      setTimeout(remove, 250); // fallback in case transitionend never fires
+      el.classList.remove("opacity-100");
+    }
+
+    function onKeyDown(e) {
+      if (e.key === "Escape") {
+        close();
+      } else if (e.key === "Tab") {
+        trapFocus(e);
+      }
+    }
+
+    // Keep keyboard focus inside the open dialog.
+    function trapFocus(e) {
+      if (!overlay) return;
+      const focusables = overlay.querySelectorAll(
+        'a[href], button, [tabindex]:not([tabindex="-1"])'
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+
+    function triggerFromEvent(e) {
+      const image = e.target.closest("img");
+      if (!image || !article.contains(image) || image.closest("a")) return null;
+      return image;
+    }
+
+    function activate(image) {
+      open(image.currentSrc || image.src, image.alt, image);
+    }
+
+    article.addEventListener("click", e => {
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+
+    article.addEventListener("keydown", e => {
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+  }
+  initLightbox();
+
+  if (!window.__lightboxSwapBound) {
+    window.__lightboxSwapBound = true;
+    document.addEventListener("astro:before-swap", () =>
+      window.__closeLightbox?.()
+    );
+  }
+
+  document.addEventListener("astro:after-swap", () =>
+    window.scrollTo({ left: 0, top: 0, behavior: "instant" })
+  );
+</script>

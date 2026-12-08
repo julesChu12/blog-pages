@@ -1,0 +1,974 @@
+<!DOCTYPE html><html dir="ltr" lang="zh-CN" class="overflow-y-scroll scroll-smooth"> <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="canonical" href="https://blog.yunmengspace.com/posts/go/redis-eviction-persistence-and-cluster/"><meta name="generator" content="Astro v6.4.2"><!-- Primary meta --><title>从 TTL 到 Cluster 分片：Redis 8.4 过期淘汰、持久化与高可用 | 开发与阅读</title><meta name="title" content="从 TTL 到 Cluster 分片：Redis 8.4 过期淘汰、持久化与高可用 | 开发与阅读"><meta name="description" content="围绕电商秒杀与订单缓存场景，梳理 Redis 8.4 过期双账本与定期抽查实测、24 bit 近似 LRU/LFU 算法、RDB CoW 与 Multi-Part AOF 重写（横向对照 InnoDB WAL/Doublewrite），以及主从 PSYNC、哨兵脑裂、Cluster 16384 槽与 Lua 原子性边界。"><meta name="author" content="博主"><link rel="sitemap" href="/sitemap-index.xml"><!-- Open Graph --><meta property="og:type" content="website"><meta property="og:site_name" content="开发与阅读"><meta property="og:title" content="从 TTL 到 Cluster 分片：Redis 8.4 过期淘汰、持久化与高可用 | 开发与阅读"><meta property="og:description" content="围绕电商秒杀与订单缓存场景，梳理 Redis 8.4 过期双账本与定期抽查实测、24 bit 近似 LRU/LFU 算法、RDB CoW 与 Multi-Part AOF 重写（横向对照 InnoDB WAL/Doublewrite），以及主从 PSYNC、哨兵脑裂、Cluster 16384 槽与 Lua 原子性边界。"><meta property="og:url" content="https://blog.yunmengspace.com/posts/go/redis-eviction-persistence-and-cluster/"><meta property="og:image" content="https://blog.yunmengspace.com/og.png"><!-- Twitter / X --><meta property="twitter:card" content="summary_large_image"><meta property="twitter:url" content="https://blog.yunmengspace.com/posts/go/redis-eviction-persistence-and-cluster/"><meta property="twitter:title" content="从 TTL 到 Cluster 分片：Redis 8.4 过期淘汰、持久化与高可用 | 开发与阅读"><meta property="twitter:description" content="围绕电商秒杀与订单缓存场景，梳理 Redis 8.4 过期双账本与定期抽查实测、24 bit 近似 LRU/LFU 算法、RDB CoW 与 Multi-Part AOF 重写（横向对照 InnoDB WAL/Doublewrite），以及主从 PSYNC、哨兵脑裂、Cluster 16384 槽与 Lua 原子性边界。"><meta property="twitter:image" content="https://blog.yunmengspace.com/og.png"><!-- RSS autodiscovery --><link rel="alternate" type="application/rss+xml" title="开发与阅读" href="https://blog.yunmengspace.com/rss.xml"><!-- Filled at runtime by theme.ts to match the current background colour --><meta name="theme-color" content=""><!-- Extra head content injected by child layouts (e.g. JSON-LD, article meta) -->  <meta property="og:type" content="article"> <meta property="article:published_time" content="2026-12-08T03:05:00.000Z"><script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"从 TTL 到 Cluster 分片：Redis 8.4 过期淘汰、持久化与高可用 | 开发与阅读","datePublished":"2026-12-08T03:05:00.000Z","author":[{"@type":"Person","name":"博主"}]}</script> <!--
+      Inline FOUC-prevention script: sets data-theme on <html> before
+      the browser paints. Runs synchronously, no defer/async.
+    --><script>
+      (function () {
+        const stored = localStorage.getItem("theme");
+        const prefersDark = window.matchMedia(
+          "(prefers-color-scheme: dark)"
+        ).matches;
+        const theme = stored ?? (prefersDark ? "dark" : "light");
+        const root = document.firstElementChild;
+        root?.setAttribute("data-theme", theme);
+        root?.classList.toggle("dark", theme === "dark");
+        // Expose value so theme.ts can skip re-detection.
+        window.__theme = { value: theme };
+      })();
+    </script><meta name="astro-view-transitions-enabled" content="true"><meta name="astro-view-transitions-fallback" content="animate"><script type="module" src="/_astro/ClientRouter.astro_astro_type_script_index_0_lang.CAqDO0tx.js"></script><link rel="stylesheet" href="/_astro/Footer.Dp5e_wdb.css">
+<style>@keyframes astroFadeInOut{0%{opacity:1}to{opacity:0}}@keyframes astroFadeIn{0%{opacity:0;mix-blend-mode:plus-lighter}to{opacity:1;mix-blend-mode:plus-lighter}}@keyframes astroFadeOut{0%{opacity:1;mix-blend-mode:plus-lighter}to{opacity:0;mix-blend-mode:plus-lighter}}@keyframes astroSlideFromRight{0%{transform:translate(100%)}}@keyframes astroSlideFromLeft{0%{transform:translate(-100%)}}@keyframes astroSlideToRight{to{transform:translate(100%)}}@keyframes astroSlideToLeft{to{transform:translate(-100%)}}@media(prefers-reduced-motion){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}[data-astro-transition-scope]{animation:none!important}}
+</style><style>[data-astro-transition-scope="astro-36ssibgs-1"] { view-transition-name: redis; }@layer astro { ::view-transition-old(redis) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(redis) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(redis) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(redis) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-2"] { view-transition-name: \6DD8\6C70\7B56\7565; }@layer astro { ::view-transition-old(\6DD8\6C70\7B56\7565) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\6DD8\6C70\7B56\7565) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\6DD8\6C70\7B56\7565) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\6DD8\6C70\7B56\7565) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-3"] { view-transition-name: \6301\4E45\5316; }@layer astro { ::view-transition-old(\6301\4E45\5316) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\6301\4E45\5316) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\6301\4E45\5316) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\6301\4E45\5316) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-4"] { view-transition-name: rdb; }@layer astro { ::view-transition-old(rdb) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(rdb) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(rdb) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(rdb) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-5"] { view-transition-name: aof; }@layer astro { ::view-transition-old(aof) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(aof) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(aof) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(aof) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-6"] { view-transition-name: cluster; }@layer astro { ::view-transition-old(cluster) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(cluster) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(cluster) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(cluster) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-7"] { view-transition-name: \590D\4E60; }@layer astro { ::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style></head> <body class="bg-background font-app text-foreground selection:bg-accent/75 selection:text-accent-foreground flex min-h-svh flex-col">    <a id="skip-to-content" href="#main-content" class="bg-background text-accent absolute inset-s-16 -top-full z-50 px-3 py-2 backdrop-blur-lg transition-all focus:top-4"> 跳转到正文 </a> <header class="app-layout flex flex-col items-center justify-between sm:flex-row"> <div class="border-border bg-background relative flex w-full items-baseline justify-between border-b py-4 sm:items-center sm:py-6"> <a href="/" class="absolute py-1 text-xl leading-8 font-semibold whitespace-nowrap sm:static sm:my-auto sm:text-2xl sm:leading-none"> 开发与阅读 </a> <nav id="nav-menu" class="flex w-full flex-col items-center sm:ms-2 sm:flex-row sm:justify-end sm:space-x-4 sm:py-0"> <button id="menu-btn" class="focus-outline self-end p-2 sm:hidden" aria-label="打开菜单" aria-expanded="false" aria-controls="menu-items" data-label-open="打开菜单" data-label-close="关闭菜单"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden" viewBox="0 0 24 24" id="close-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M18 6 6 18M6 6l12 12" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="icon icon-tabler icons-tabler-outline icon-tabler-menu-deep" viewBox="0 0 24 24" id="menu-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 6h16M7 12h13M10 18h10" /></svg> </button> <ul id="menu-items" class="[&>li>a]:hover:text-accent mt-4 hidden w-44 grid-cols-2 place-content-center gap-2 sm:mt-0 sm:flex sm:w-auto sm:gap-x-5 sm:gap-y-0 sm:[&>li]:h-8 [&>li>a]:block [&>li>a]:px-4 [&>li>a]:py-3 [&>li>a]:text-center [&>li>a]:font-medium sm:[&>li>a]:px-2 sm:[&>li>a]:py-1"> <li class="col-span-2"> <a href="/posts/" class="active-nav"> 文章 </a> </li> <li class="col-span-2"> <a href="/categories/">
+栏目
+</a> </li> <li class="col-span-2"> <a href="/about/"> 关于 </a> </li> <li class="col-span-2"> <a href="/archives/" title="归档" aria-label="归档" class="group inline-flex items-center gap-1 hover:text-accent focus-outline flex size-full justify-center p-3 sm:relative sm:size-8 sm:p-0">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden sm:absolute sm:top-1/2 sm:left-1/2 sm:block sm:size-6 sm:-translate-x-1/2 sm:-translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v0a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4" /></svg> <span class="sm:sr-only">归档</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <a href="/search/" title="搜索" aria-label="搜索" class="group inline-flex items-center gap-1 hover:text-accent focus-outline relative size-8">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-1/2 left-1/2 size-6 -translate-x-1/2 -translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M21 21l-6-6" /></svg> <span class="sr-only">搜索</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <button id="theme-btn" class="focus-outline hover:[&>svg]:stroke-accent relative size-12 p-4 sm:size-8" title="切换深浅色" aria-label="auto" aria-live="polite"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 3h.393a7.5 7.5 0 0 0 7.92 12.446A9 9 0 1 1 12 2.992z" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M14.828 14.828a4 4 0 1 0-5.656-5.656 4 4 0 0 0 5.656 5.656M6.343 17.657l-1.414 1.414M6.343 6.343 4.929 4.929M17.657 6.343l1.414-1.414M17.657 17.657l1.414 1.414M4 12H2M12 4V2M20 12h2M12 20v2" /></svg> </button> </li> </ul> </nav> </div> </header> <script type="module">function c(){const e=document.querySelector("#menu-btn"),t=document.querySelector("#menu-items"),n=document.querySelector("#menu-icon"),s=document.querySelector("#close-icon");if(!e||!t||!n||!s)return;const a=e.dataset.labelOpen??"Open menu",l=e.dataset.labelClose??"Close menu";e.addEventListener("click",()=>{const o=e.getAttribute("aria-expanded")==="true";e.setAttribute("aria-expanded",o?"false":"true"),e.setAttribute("aria-label",o?a:l),t.classList.toggle("hidden"),t.classList.toggle("grid"),n.classList.toggle("hidden"),s.classList.toggle("hidden")})}c();document.addEventListener("astro:after-swap",c);</script> <div class="app-layout flex items-center justify-start"><a id="back-button" href="/" class="group inline-flex items-center gap-1 hover:text-accent focus-outline hover:text-foreground/75 -ms-2 mt-8 mb-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="m15 6-6 6 6 6" /></svg><span>返回列表</span> </a></div><script type="module">function o(){const t=document.querySelector("#back-button"),e=sessionStorage.getItem("backUrl");e&&t&&(t.href=e)}document.addEventListener("astro:page-load",o);o();</script> <main id="main-content" class="app-layout" data-pagefind-body> <a href="/categories/go/" class="text-accent mb-4 block w-fit text-sm font-medium" data-pagefind-filter="栏目"> Go </a>  <h1 style="view-transition-name:u004ece-ttl-u005230-cluster-u005206u007247u00ff1a-redis-8-4-u008fc7u00671fu006dd8u006c70u003001u006301u004e45u005316u004e0eu009ad8u0053efu007528" class="text-foreground inline-block text-2xl leading-snug font-bold sm:text-3xl"> 从 TTL 到 Cluster 分片：Redis 8.4 过期淘汰、持久化与高可用 </h1> <div class="my-2 flex items-center gap-2"> <div class="text-muted-foreground flex items-center gap-x-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 min-w-5.5" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM16 3v4M8 3v4M4 11h16M7 14h.013M10.01 14h.005M13.01 14h.005M16.015 14h.005M13.015 17h.005M7.01 17h.005M10.01 17h.005" /></svg>  <time class="text-sm sm:text-base" datetime="2026-12-08T03:05:00.000Z"> 2026 年 12 月 8 日 </time> </div> <span aria-hidden="true" class="text-muted-foreground max-sm:hidden hidden">
+|
+</span>  </div> <article id="article" class="mt-8 w-full app-prose max-w-app prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)"> <p>上一篇我们把单机 Redis 的事件循环和内存编码拆了个底朝天。但在真实的线上环境里，内存总有打满的一天、缓存总有到期的一刻、机器总会突然断电、单台主库总有扛不住写入的时候。</p>
+<p>这篇接着沿着电商秒杀与订单缓存场景，把 <strong>过期删除 → 内存淘汰 → RDB/AOF 持久化（与 InnoDB 横向对照） → 主从/哨兵/Cluster 与原子性边界</strong> 整条链路串起来。所有实测输出与源码锚点同样基于 <strong>Redis 8.4.2</strong> 验证。</p>
+<h2 id="目录">目录</h2>
+<p></p><details><summary>展开文章目录</summary><p></p>
+<ul>
+<li><a href="#%E8%BF%87%E6%9C%9F-key-%E5%88%B0%E7%82%B9%E4%BA%86%E4%B8%BA%E4%BB%80%E4%B9%88%E8%BF%98%E8%B5%96%E5%9C%A8%E5%86%85%E5%AD%98%E9%87%8C">过期 key 到点了，为什么还赖在内存里？</a>
+<ul>
+<li><a href="#%E4%B8%BB%E4%BB%8Eaof-%E4%B8%8E-lua-%E9%87%8C%E7%9A%84%E4%B8%89%E4%B8%AA%E8%BF%87%E6%9C%9F%E8%BE%B9%E7%95%8C">主从、AOF 与 Lua 里的三个过期边界</a></li>
+</ul>
+</li>
+<li><a href="#%E5%86%85%E5%AD%98%E6%89%93%E6%BB%A1%E6%80%8E%E4%B9%88%E8%B8%A2%E4%BA%BA8-%E7%A7%8D%E7%AD%96%E7%95%A5%E4%B8%8E-24-bit-%E8%BF%91%E4%BC%BC-lru--lfu">内存打满怎么踢人：8 种策略与 24 bit 近似 LRU / LFU</a>
+<ul>
+<li><a href="#%E9%9B%B6%E9%93%BE%E8%A1%A8%E5%86%85%E5%AD%98%E7%9A%84%E7%A7%98%E5%AF%8624-bit-o-lru--16-%E6%A0%BC%E6%B7%98%E6%B1%B0%E6%B1%A0">零链表内存的秘密：24 bit <code>o->lru</code> + 16 格淘汰池</a></li>
+</ul>
+</li>
+<li><a href="#rdb-%E4%B8%8E-aof-%E6%8C%81%E4%B9%85%E5%8C%96%E4%B8%A2%E6%95%B0%E6%8D%AE%E8%BE%B9%E7%95%8C%E4%B8%8E-innodb-%E5%AF%B9%E7%85%A7">RDB 与 AOF 持久化：丢数据边界与 InnoDB 对照</a>
+<ul>
+<li><a href="#rdb-%E5%BF%AB%E7%85%A7fork-%E9%A1%B5%E8%A1%A8%E5%8D%A1%E9%A1%BF%E4%B8%8E%E5%86%99%E6%97%B6%E5%A4%8D%E5%88%B6cow">RDB 快照：<code>fork</code> 页表卡顿与写时复制（CoW）</a></li>
+<li><a href="#aof%E4%B8%89%E7%A7%8D-appendfsync-%E4%B8%8E-multi-part-aof-%E9%87%8D%E5%86%99">AOF、三种 <code>appendfsync</code> 与 Multi-Part AOF 重写</a></li>
+<li><a href="#%E6%A8%AA%E5%90%91%E5%AF%B9%E7%85%A7-mysql-innodb%E4%B8%BA%E4%BB%80%E4%B9%88-redis-%E4%B8%8D%E8%83%BD%E5%BD%93%E7%BB%9D%E4%B8%8D%E4%B8%A2%E6%95%B0%E6%8D%AE%E7%9A%84%E4%B8%BB%E5%BA%93">横向对照 MySQL InnoDB：为什么 Redis 不能当“绝不丢数据的主库”？</a></li>
+</ul>
+</li>
+<li><a href="#%E4%B8%BB%E4%BB%8E%E5%93%A8%E5%85%B5cluster-%E4%B8%8E%E5%8E%9F%E5%AD%90%E6%80%A7%E8%BE%B9%E7%95%8C">主从、哨兵、Cluster 与原子性边界</a>
+<ul>
+<li><a href="#%E4%B8%BB%E4%BB%8E%E5%A4%8D%E5%88%B6%E4%B8%8E%E5%93%A8%E5%85%B5%E8%84%91%E8%A3%82">主从复制与哨兵脑裂</a></li>
+<li><a href="#cluster-%E5%88%86%E7%89%8716384-%E6%A7%BD%E5%AE%A2%E6%88%B7%E7%AB%AF%E8%B7%AF%E7%94%B1%E4%B8%8E-5-%E6%AD%A5%E5%9C%A8%E7%BA%BF%E6%90%AC%E6%A7%BD">Cluster 分片：16384 槽、客户端路由与 5 步在线搬槽</a></li>
+<li><a href="#pipelinemultiexec-%E4%B8%8E-lua-%E7%9A%84%E5%8E%9F%E5%AD%90%E6%80%A7%E8%BE%B9%E7%95%8C"><code>Pipeline</code>、<code>MULTI/EXEC</code> 与 Lua 的原子性边界</a></li>
+</ul>
+</li>
+</ul>
+<p></p></details><p></p>
+<h2 id="过期-key-到点了为什么还赖在内存里">过期 key 到点了，为什么还赖在内存里？</h2>
+<p>先看一组容器 <code>redis:8.4.2</code> 里的实测：往库里写入 <strong>10,000 个带过期时间的订单缓存</strong>——其中 9,500 个 1 小时后过期，500 个 <strong>2 秒后过期</strong>（过期占比 <strong>5%</strong>）：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>时间点</th><th align="right"><code>DBSIZE</code></th><th>现场观察</th></tr></thead><tbody><tr><td><code>t = 0.0 s</code></td><td align="right"><code>10000</code></td><td>写入完成</td></tr><tr><td><code>t = 2.3 s</code>（已过期 0.3 s）</td><td align="right"><code>9997</code></td><td>只清掉 3 个，<strong>497 个死 key 仍占内存</strong></td></tr><tr><td><code>t = 4.3 s</code>（已过期 2.3 s）</td><td align="right"><code>9984</code></td><td>只清掉 16 个，<strong>484 个死 key 赖着不走</strong></td></tr><tr><td><code>t = 4.4 s</code>（程序挨个 <code>GET</code> 这 500 个）</td><td align="right"><strong><code>9500</code></strong></td><td><strong>500 次 <code>GET</code> 全返 <code>nil</code></strong>，死 key 瞬间清零</td></tr></tbody></table>
+<p>原因在于 Redis 不可能给 100 万个带 TTL 的 key 各自挂一个精准定时器（单线程会被闹钟拖死）。每个 DB 底层维护两本账（<code>server.h:1127-1130</code>）：主账本 <code>keys</code> 存所有数据，过期账本 <code>expires</code> <strong>只记录设了 TTL 的 key 及其绝对毫秒时间戳</strong>。删除靠“两条腿”配合：</p>
+<ol>
+<li><strong>惰性删除（<code>expireIfNeeded</code>，<code>db.c:2737</code>）</strong>：不读不管，一读就查。只要客户端来读/写，先判 <code>now > 过期时间戳</code>，过点立刻删掉并返回 <code>nil</code>——绝对不吐过期脏数据，但没人读的僵尸 key 会一直躺着。</li>
+<li><strong>定期删除（<code>activeExpireCycle</code>，<code>expire.c:95-98, 287</code>）</strong>：<code>serverCron</code>（默认每秒 10 次）每次随机从 <code>expires</code> 抽 <strong>20 个</strong> key 清理：
+<ul>
+<li>若这批里过期占比 <strong><code>> 10%</code></strong>（超过 2 个），说明死 key 很多，继续再抽下一批；</li>
+<li>若 <strong><code>≤ 10%</code></strong>，立刻收工不浪费 CPU；</li>
+<li><strong>时间上限保护</strong>：就算零点 50 万张优惠券同时过期，慢循环每轮最多吃掉 <strong>25% CPU 时间</strong>（默认 <code>hz=10</code> 时每轮最多 <code>25 ms</code>），<code>beforeSleep</code> 里的快循环最多 <code>1 ms</code>。</li>
+</ul>
+</li>
+</ol>
+<p>回头看开头的实验：500 / 10000 = <code>5%</code> 低于 <code>10%</code> 停手线，所以每轮抽完 20 个就收工了。</p>
+<blockquote><p><strong>两个直接工程结论</strong>：</p><ul>
+<li><strong>TTL 必须加随机抖动</strong>（如 <code>距离零点秒数 + rand(0, 300)</code>），否则零点大量 key 同时到期会触发定期删除顶着 25% CPU 上限连轴转，同时主库每删一条都会往从库复制通道灌一条 <code>DEL</code>，直接拉高主从延迟。</li>
+<li><strong>强业务截止时间交给业务字段</strong>：优惠券等场景在 JSON 值里自带 <code>end_time</code> 兜底判断，Redis TTL 只负责打散回收内存，既保零点 100% 精准失效又保系统平稳。</li>
+</ul></blockquote>
+<h3 id="主从aof-与-lua-里的三个过期边界">主从、AOF 与 Lua 里的三个过期边界</h3>
+<ul>
+<li><strong>主从复制</strong>：<strong>从库绝不自己删过期 key</strong>（防主从时钟误差导致数据分叉），全等主库删除后合成 <code>DEL</code> 广播过来；但客户端读从库遇到已过期的 key 时，从库会逻辑上直接返回 <code>nil</code>（<code>db.c:2773-2802</code> 返回 <code>KEY_EXPIRED</code>），不吐脏数据。</li>
+<li><strong>AOF 与时钟跳变</strong>：相对时间 <code>EX 60</code> 写入 AOF 和发给从库前都会转成<strong>绝对毫秒时间戳 <code>PEXPIREAT</code></strong>（防重启重放给废券续命）。反过来，如果运维把服务器时钟突然拨快 2 小时，库里 2 小时内到期的缓存会瞬间集体失效。</li>
+<li><strong>Lua 脚本时间冻结</strong>：命令与整个 Lua 脚本执行期间，过期判断时钟冻结在入口那一刻（<code>commandTimeSnapshot</code>，<code>server.c:250-265</code>），不会前半段读到、后半段突然消失。</li>
+</ul>
+<h2 id="内存打满怎么踢人8-种策略与-24-bit-近似-lru--lfu">内存打满怎么踢人：8 种策略与 24 bit 近似 LRU / LFU</h2>
+<p>当 <code>used_memory</code> 撞上 <code>maxmemory</code>（默认 <code>0</code> 不限，易被 OS <code>OOMKiller</code> 杀掉），每次执行占内存的写命令前都要先踢人。8 种 <code>maxmemory-policy</code> 按「<strong>范围 × 规则</strong>」一张表记死：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>范围 \ 规则</th><th>最久未用 (<code>lru</code>)</th><th>频率最低 (<code>lfu</code>)</th><th>随机 (<code>random</code>)</th><th>最快过期 (<code>ttl</code>)</th></tr></thead><tbody><tr><td><strong><code>allkeys-*</code></strong>（全库都可踢）</td><td><code>allkeys-lru</code></td><td><strong><code>allkeys-lfu</code></strong></td><td><code>allkeys-random</code></td><td>—</td></tr><tr><td><strong><code>volatile-*</code></strong>（只踢带 TTL 的）</td><td><code>volatile-lru</code></td><td><code>volatile-lfu</code></td><td><code>volatile-random</code></td><td><code>volatile-ttl</code></td></tr><tr><td><strong>默认策略</strong></td><td><strong><code>noeviction</code></strong>（谁也不踢，写直接报错 OOM）</td><td></td><td></td><td></td></tr></tbody></table>
+<p><strong>电商踩坑选型</strong>：</p>
+<ul>
+<li>假如一台实例里混放了带 TTL 的商品缓存和<strong>不带 TTL 的商家全局配置</strong>，错配成 <code>allkeys-lru</code> 会酿成双重事故：① 没 TTL 的全局配置也会被踢掉；② 爬虫把冷门商品扫一遍后，<code>LRU</code> 只看“最近一次访问时间”，会把真正高热度的爆款全部洗出缓存（缓存污染）。</li>
+<li>混用场景必须选 <strong><code>volatile-lfu</code></strong>（纯缓存独立实例首选 <strong><code>allkeys-lfu</code></strong>）。</li>
+</ul>
+<h3 id="零链表内存的秘密24-bit-o-lru--16-格淘汰池">零链表内存的秘密：24 bit <code>o->lru</code> + 16 格淘汰池</h3>
+<p>做严格 LRU 需要给全库建巨大的全局双向链表，内存和 CPU 都吃不消。Redis 一条链表都没建，全靠榨干上一篇讲过的 16 字节对象头里的 <strong><code>24 bit</code> <code>lru</code> 字段</strong>（<code>evict.c:55-83, 265-308</code>）：</p>
+<ol>
+<li>
+<p><strong>开 LRU 时</strong>：24 bit 直接存秒级时间戳（取低 24 位，约 <strong>194 天</strong>一圈），从 <code>server.lruclock</code> 缓存时钟读取，写入只要 1 条赋值指令；淘汰时用当前时钟减 <code>o->lru</code> 算闲置时间（自动处理回绕）。</p>
+</li>
+<li>
+<p><strong>开 LFU 时</strong>：把 24 bit 劈成两半——<strong>高 16 bit</strong> 存上次访问的<strong>分钟时间戳</strong>（约 <strong>45.5 天</strong>一圈），<strong>低 8 bit（0~255）</strong> 存<strong>热度分</strong>：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>|&#x3C;------------- 24 bit (o->lru) ------------->|</span></span>
+<span class="line"><span>+---------------------------+-----------------+</span></span>
+<span class="line"><span>|     高 16 bit: ldt        |  低 8 bit: logc |</span></span>
+<span class="line"><span>|   上次访问的分钟时间戳       |  热度分 (0~255)  |</span></span>
+<span class="line"><span>+---------------------------+-----------------+</span></span></code></pre>
+<ul>
+<li><strong>新手保护</strong>：新 key 出生自带 <strong><code>5</code> 分</strong>（<code>LFU_INIT_VAL = 5</code>），避免刚写入就被秒踢。</li>
+<li><strong>时间衰减</strong>：每闲置 <code>lfu-decay-time</code> 分钟（默认 <strong>1 分钟</strong>）扣 1 分，防止去年的爆款霸占今年的热度榜。</li>
+<li><strong>对数概率加分</strong>：用 0~255 区分百次与百万次访问，靠概率公式 $p = \frac{1}{(\text{counter} - 5) \times 10 + 1}$（默认 <code>lfu-log-factor = 10</code>）掷骰子加分——<code>≤ 5</code> 分时 100% 加 1，到了 <code>105</code> 分平均要点 ~1001 次才涨 1 分。</li>
+<li><strong>隐藏细节</strong>：只要后台在跑 <code>BGSAVE</code> / AOF 重写子进程，<code>lookupKey</code> 会直接<strong>跳过更新 <code>o->lru</code></strong>（<code>db.c:277-283</code>），防止仅仅因为读 key 改了对象头就触发 CoW！</li>
+</ul>
+</li>
+<li>
+<p><strong>16 格淘汰池（<code>EVPOOL_SIZE = 16</code>）</strong>：内存满时不排全库，而是随机抽 <strong><code>maxmemory-samples</code>（默认 5 个）</strong> key，统一换算成“越大越该踢”的 <code>idle</code> 分（LRU 用闲置毫秒、LFU 用 <code>255 - 衰减后分数</code>、TTL 用 <code>ULLONG_MAX - 过期时间</code>），插进 16 格有序淘汰池，踢掉最右边那个，其余 15 个继续留在池里跨轮比武（<code>evict.c:134-225</code>）。</p>
+</li>
+</ol>
+<h2 id="rdb-与-aof-持久化丢数据边界与-innodb-对照">RDB 与 AOF 持久化：丢数据边界与 InnoDB 对照</h2>
+<h3 id="rdb-快照fork-页表卡顿与写时复制cow">RDB 快照：<code>fork</code> 页表卡顿与写时复制（CoW）</h3>
+<p><code>BGSAVE</code>（包括 <code>save</code> 定时规则与主从全量同步底层）都是主线程 <code>fork()</code> 一个子进程去写 <code>dump.rdb</code>。<code>fork()</code> 瞬间 OS 不拷数据，只拷贝页表，父子进程共享只读物理页；只有父进程修改某页时，OS 才触发**写时复制（CoW）**把那 4 KB 页复制一份给父进程改写，子进程里的快照纹丝不动。</p>
+<p>我们在容器 <code>redis:8.4.2</code>（写入 80 MiB 数据，<code>rss ≈ 92 MiB</code>）实测了空闲期 vs 高写入期 <code>BGSAVE</code>：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>场景</th><th align="right"><code>latest_fork_usec</code>（<code>INFO stats</code>）</th><th align="right"><code>rdb_last_cow_size</code>（CoW 额外内存）</th></tr></thead><tbody><tr><td>空闲期 <code>BGSAVE</code></td><td align="right"><code>1725 µs</code></td><td align="right"><strong><code>0.92 MiB</code></strong></td></tr><tr><td>高写入期 <code>BGSAVE</code>（边拍边改写）</td><td align="right"><code>611 µs</code></td><td align="right"><strong><code>46.56 MiB</code></strong>（暴涨 <strong>50 倍</strong>！）</td></tr></tbody></table>
+<p>由此直接导出三条生产铁律：</p>
+<ol>
+<li><strong>单实例内存尽量 ≤ 10 GB</strong>：实例越大，页表越大，<code>fork()</code> 拷贝页表同步卡死主线程时间（<code>latest_fork_usec</code>）可能飙到几百毫秒。</li>
+<li><strong><code>maxmemory</code> 留足 30%~50% 余量，并务必关闭 Linux 透明大页（THP）</strong>：普通页 4 KB，开了 THP 一页膨胀成 <strong>2 MB（512 倍）</strong>——前台改 1 字节库存，CoW 都要强行复制 2 MB，极易打爆物理内存触发 <code>OOMKiller</code>。（同时盯 <code>mem_fragmentation_ratio</code>：<code>> 1.5</code> 碎片偏高可开 <code>activedefrag</code>，<code>&#x3C; 1.0</code> 说明落进磁盘 Swap，必须关 Swap。）</li>
+<li><strong>纯 RDB 天然会丢最后几分钟数据</strong>（两次快照之间断电全丢）。</li>
+</ol>
+<h3 id="aof三种-appendfsync-与-multi-part-aof-重写">AOF、三种 <code>appendfsync</code> 与 Multi-Part AOF 重写</h3>
+<p>AOF 采用 <strong>先改内存、后写日志</strong>，落盘经过三个驿站：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>[1. Redis 内存 aof_buf] ──(主线程 write)──> [2. OS Page Cache] ──(bio_aof fsync)──> [3. 物理硬盘]</span></span>
+<span class="line"><span>       (断电全丢)                              (断电全丢)                                (断电不丢)</span></span></code></pre>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th><code>appendfsync</code></th><th>谁调 <code>fsync()</code></th><th>吞吐</th><th>断电丢数据边界</th></tr></thead><tbody><tr><td><code>always</code></td><td>主线程每圈同步 <code>fsync</code></td><td>极差（几千 QPS）</td><td>极少，但直接废掉 Redis 高吞吐</td></tr><tr><td><strong><code>everysec</code>（默认）</strong></td><td>后台 <strong><code>bio_aof</code></strong> 每秒刷一次</td><td><strong>高（推荐）</strong></td><td><strong>通常 ≤ 1 秒</strong>；磁盘卡死时<strong>可能丢 ~2 秒且卡主线程</strong></td></tr><tr><td><code>no</code></td><td>交给 OS 自行刷盘</td><td>最高</td><td>可能丢几十秒</td></tr></tbody></table>
+<p><strong><code>everysec</code> 著名的 2 秒反压坑</strong>（<code>aof.c:1147, 1191-1196</code>）：如果硬盘 IO 被打满、<code>bio_aof</code> 拿着文件锁做 <code>fsync()</code> 迟迟未完，主线程在 <code>beforeSleep</code> 里前 <strong>2 秒</strong> 会主动推迟 <code>write()</code> 先忍着继续接请求；一旦超过 <strong><code>2000 ms</code></strong> 还没完，主线程怕积压太多，硬着头皮强行调 <code>write()</code> → 立刻撞上文件锁，<strong>主线程跟着卡死</strong>，若此刻断电这 2 秒积压全丢。</p>
+<p>为了防止 AOF 文件无限膨胀，Redis 7.0+ / 8.4.2 全面升级为 <strong>Multi-Part AOF + 默认混合持久化（<code>aof-use-rdb-preamble yes</code>）</strong>，重写只需 4 步流水线（<code>aof.c:2516-2825</code>）：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>1. 主线程先刷旧缓冲 -> 原地新开 2.incr.aof -> 然后才 fork()！（保证 fork 前归快照、fork 后归 2.incr，零内存缓冲）</span></span>
+<span class="line"><span>2. 子进程对着内存写临时底稿（默认直接写 RDB 二进制格式；若纯文本模式，集合每 64 个元素拆一条命令，每 4MB 增量 fsync）</span></span>
+<span class="line"><span>3. 子进程退出 -> 主线程将临时文件原子 rename 成 2.base.rdb -> 原子覆盖 appendonly.aof.manifest 清单</span></span>
+<span class="line"><span>4. 后台异步删除旧的 1.base 与 1.incr（若第 3 步前磁盘满失败，旧清单仍完整串着 1.base + 1.incr + 2.incr，零丢失）</span></span></code></pre>
+<p>重启恢复时：<strong>先秒速载入 RDB 格式的 <code>base</code> 底稿，再把尾部很小一段 <code>incr</code> 文本命令重放一遍</strong>，同时拿下 RDB 的恢复速度与 AOF 的秒级不丢。</p>
+<h3 id="横向对照-mysql-innodb为什么-redis-不能当绝不丢数据的主库">横向对照 MySQL InnoDB：为什么 Redis 不能当“绝不丢数据的主库”？</h3>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>维度</th><th>MySQL InnoDB</th><th>Redis（RDB + AOF）</th></tr></thead><tbody><tr><td><strong>写日志时机</strong></td><td><strong>WAL（先落盘再回 OK）</strong>：双 1 下 <code>redo</code> + <code>binlog</code> 刷盘才返回提交成功</td><td><strong>Write-After（先改内存回 OK，后异步落盘）</strong></td></tr><tr><td><strong>需要 Doublewrite 吗？</strong></td><td><strong>必须</strong>：16 KB 数据页<strong>原地覆盖写</strong>，写一半断电会“页撕裂”毁掉旧页</td><td><strong>不需要</strong>：RDB / AOF 重写是<strong>新临时文件原子 <code>rename</code></strong>；普通 AOF 只在<strong>末尾追加写</strong>，绝不覆写旧数据</td></tr><tr><td><strong>需要 Undo 回滚吗？</strong></td><td><strong>需要</strong>：支持多语句事务与崩溃回滚</td><td><strong>不需要</strong>：单条命令瞬间完成，重启无脑重放</td></tr><tr><td><strong>业务边界</strong></td><td>扣款、正式订单：宁弃高 QPS 也要 0 丢失</td><td>缓存、排行榜、秒杀前排挡流量：容忍极端丢 1 秒换十万 QPS</td></tr></tbody></table>
+<h2 id="主从哨兵cluster-与原子性边界">主从、哨兵、Cluster 与原子性边界</h2>
+<h3 id="主从复制与哨兵脑裂">主从复制与哨兵脑裂</h3>
+<p>加从库<strong>只能扛读、不能扛写</strong>（所有写仍打主库并异步推往从库）。断网重连走 <strong><code>PSYNC &#x3C;replid> &#x3C;offset></code></strong>（<code>replication.c:855</code>）：只要主库内存中 <code>repl_backlog</code> 滑动历史本还留着从库缺的那段字节，就走毫秒级增量续传 <code>CONTINUE</code>；一旦被覆盖，被迫触发全量 <code>BGSAVE</code> + 重传 RDB。</p>
+<ul>
+<li><strong>线上必改坑</strong>：默认 <strong><code>repl-backlog-size = 1 MB</code></strong>（<code>config.c:3245</code>）极小！写入 8 MB/s 时网络抖 2 秒就会冲爆 1 MB 触发全量同步风暴，生产应按 <code>写入速率 × 允许断网秒数 × 2</code> 调大（如 <code>512 MB</code>）。</li>
+<li><strong>哨兵选主</strong>：奇数台哨兵（≥3）先各自判定<strong>主观下线（SDOWN）</strong>，凑够 <code>quorum</code> 定性<strong>客观下线（ODOWN）</strong>，投票过半选出 Leader，按 <strong>健康度 → 优先级 <code>replica-priority</code> → 复制偏移量 <code>offset</code> 最大 → <code>runid</code> 最小</strong> 挑新主（<code>sentinel.c:4600, 5051</code>）。</li>
+<li><strong>脑裂丢数据止损</strong>：若旧主库与从库/哨兵内网断开 15 秒、但业务仍连着旧主写入，切主恢复后旧主降级全量同步会被<strong>清空重写</strong>，那 15 秒数据全丢。必须在配置里加两道红线（默认关闭）：<code>min-replicas-to-write 1</code> + <code>min-replicas-max-lag 10</code>（<code>config.c:3210-3211</code>），孤岛超过 10 秒旧主立刻拒写。</li>
+</ul>
+<h3 id="cluster-分片16384-槽客户端路由与-5-步在线搬槽">Cluster 分片：16384 槽、客户端路由与 5 步在线搬槽</h3>
+<p>多主扛写靠 Redis Cluster，把数据映射到 <strong><code>16,384</code> 个哈希槽</strong>（<code>slot = CRC16(key) % 16384</code>；不选 <code>65536</code> 是为了把 Gossip 心跳包里的槽位图控制在 <code>2 KB</code> 而非 <code>8 KB</code>）。</p>
+<ul>
+<li><strong>两端算槽分工</strong>：Go 客户端（如 <code>go-redis</code> <code>NewClusterClient</code>）启动时发 <code>CLUSTER SLOTS</code> 拉回路由地图，<strong>平时在客户端本地算槽直连目标节点</strong>；Redis 服务端收到后必须重算兜底校验（<code>cluster.h:65</code>）。</li>
+<li><strong>跨槽与 <code>{Hash Tag}</code></strong>：多 key 命令或 Lua 脚本要求所有 key 落在同一个槽，否则报 <code>CROSSSLOT</code>。例如实算 <code>stock:sku:1001</code>（槽 <code>13396</code>）与 <code>order:sku:1001</code>（槽 <code>13661</code>）跨槽；改用大括号 <strong><code>stock:{sku:1001}</code></strong> 和 <strong><code>order:{sku:1001}</code></strong> 后，两边都只拿 <code>{}</code> 内子串算 <code>CRC16</code>，共同落在槽 <strong><code>12430</code></strong>。但切忌把全库公共前缀塞进 <code>{}</code>（如 <code>{order}:1001</code>），否则引发严重数据倾斜。</li>
+<li><strong>新节点扩容 5 步搬家协议（串联 <code>ASK</code> 与 <code>MOVED</code>）</strong>：
+<ol>
+<li>新节点 D <code>CLUSTER MEET</code> 入伙（初始 <code>0</code> 槽）；</li>
+<li>两头挂牌：D 设 <code>IMPORTING</code>，老节点 A 设 <code>MIGRATING</code>——搬家中 A 查不到 key 时回 <strong><code>-ASK</code></strong>，客户端发 <code>ASKING</code> 通行证临时去 D 读，<strong>不改本地路由表</strong>；</li>
+<li>循环 <code>CLUSTER GETKEYSINSLOT</code> + <code>MIGRATE</code> 按批搬 key（同步阻塞，大 Key 极易卡死；Redis 8.4 已引入异步流式 <code>CLUSTER MIGRATESLOTS</code>）；</li>
+<li>搬空后发 <code>CLUSTER SETSLOT &#x3C;slot> NODE &#x3C;D></code> 全集群官宣；</li>
+<li>客户端旧缓存打到 A，A 回 <strong><code>-MOVED</code></strong>，客户端刷新本地路由表永久直连 D（<code>cluster.c:1365-1433</code>）。</li>
+</ol>
+</li>
+</ul>
+<h3 id="pipelinemultiexec-与-lua-的原子性边界"><code>Pipeline</code>、<code>MULTI/EXEC</code> 与 Lua 的原子性边界</h3>
+<p><strong>单线程只保证单条命令不被打断</strong>，业务里「先 <code>GET</code> 判断 → 再 <code>DECR</code>」跨两次网络往返照样超卖。我们把完全相同的 3 条命令（<code>DECR stock:1001</code> / 对字符串 <code>INCR</code> 报错 / <code>DECR stock:1001</code>，初始 <code>stock = 10</code>）分别放进 <code>MULTI/EXEC</code> 与 Lua <code>redis.call</code> 里实测：</p>
+<ul>
+<li><strong><code>MULTI / EXEC</code></strong>：返回 <code>[:9, -ERR ..., :8]</code>，最终 <code>stock = 8</code>——<strong>运行期报错既不回滚、也不中断后续命令</strong>！</li>
+<li><strong>Lua <code>redis.call</code></strong>：第 2 行报错立刻中断返回 <code>-ERR</code>，第 3 行没跑，最终 <code>stock = 9</code>——<strong>立刻停，但前面已执行的写操作同样绝不回滚！</strong></li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>方式</th><th>会被别人插队吗？</th><th>运行期报错回滚吗？</th><th>工程用法与雷区</th></tr></thead><tbody><tr><td><code>Pipeline</code></td><td><strong>会插队</strong>（只省网络 RTT）</td><td>不回滚</td><td>无依赖的批量读写提速</td></tr><tr><td><code>WATCH</code> + <code>MULTI/EXEC</code></td><td><code>EXEC</code> 时不插队</td><td><strong>不回滚</strong></td><td>低冲突乐观锁；高并发秒杀重试打废性能</td></tr><tr><td><strong>Lua（<code>EVALSHA</code>）</strong></td><td><strong>整段不插队</strong></td><td><strong>不回滚</strong>（<code>redis.call</code> 中断）</td><td><strong>秒杀扣库存、限流、分布式锁解锁首选</strong>；必须所有校验放前面、最后统一写；禁写慢循环（超 5 秒且已写过数据连 <code>SCRIPT KILL</code> 都杀不掉，只能 <code>SHUTDOWN NOSAVE</code>）</td></tr></tbody></table>
+<hr>
+<p>至此，Redis 上篇底层内核的全部五块拼图（事件循环、内存编码、过期淘汰、持久化、高可用与原子性）全部闭环。下一阶段我们将直接把这些底层边界带进 Go 代码，进入 <strong>Redis × MySQL 高并发全链路实战</strong>。</p> </article> <hr class="my-8 border-dashed">  <div id="btt-btn-container" class="fixed inset-e-4 bottom-8 z-50 md:sticky md:inset-e-auto md:float-end md:me-1 translate-y-14 opacity-0 transition duration-500"> <button data-button="back-to-top" class="group bg-background relative px-2 py-1 size-14 rounded-full shadow-xl md:h-8 md:w-fit md:rounded-md md:shadow-none md:focus-visible:rounded-none md:bg-background/35 md:bg-clip-padding md:backdrop-blur-lg"> <span id="progress-indicator" class="absolute inset-0 -z-10 block size-14 scale-110 rounded-full bg-transparent md:hidden md:h-8 md:rounded-md"></span> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block rotate-90 md:hidden" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <span class="group-hover:text-accent sr-only text-sm md:not-sr-only"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 5v14M16 9l-4-4M8 9l4-4" /></svg> 回到顶部 </span> </button> </div> <script data-astro-rerun>
+  function backToTop() {
+    const rootElement = document.documentElement;
+    const btnContainer = document.querySelector("#btt-btn-container");
+    const backToTopBtn = document.querySelector("[data-button='back-to-top']");
+    const progressIndicator = document.querySelector("#progress-indicator");
+
+    if (!rootElement || !btnContainer || !backToTopBtn || !progressIndicator)
+      return;
+
+    backToTopBtn.addEventListener("click", () => {
+      document.body.scrollTop = 0;
+      document.documentElement.scrollTop = 0;
+    });
+
+    let lastVisible = null;
+    function handleScroll() {
+      const scrollTotal = rootElement.scrollHeight - rootElement.clientHeight;
+      const scrollTop = rootElement.scrollTop;
+      const scrollPercent = Math.floor((scrollTop / scrollTotal) * 100);
+
+      progressIndicator.style.setProperty(
+        "background-image",
+        `conic-gradient(var(--accent), var(--accent) ${scrollPercent}%, transparent ${scrollPercent}%)`
+      );
+
+      const isVisible = scrollTop / scrollTotal > 0.3;
+
+      if (isVisible !== lastVisible) {
+        btnContainer.classList.toggle("opacity-100", isVisible);
+        btnContainer.classList.toggle("translate-y-0", isVisible);
+        btnContainer.classList.toggle("opacity-0", !isVisible);
+        btnContainer.classList.toggle("translate-y-14", !isVisible);
+        lastVisible = isVisible;
+      }
+    }
+
+    let ticking = false;
+    document.addEventListener("scroll", () => {
+      if (!ticking) {
+        window.requestAnimationFrame(() => {
+          handleScroll();
+          ticking = false;
+        });
+        ticking = true;
+      }
+    });
+  }
+  backToTop();
+</script> <ul class="mt-4 mb-8 flex flex-wrap gap-4 sm:my-8"> <li> <a href="/tags/redis/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-1"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Redis </a> </li><li> <a href="/tags/淘汰策略/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 淘汰策略 </a> </li><li> <a href="/tags/持久化/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-3"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 持久化 </a> </li><li> <a href="/tags/rdb/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-4"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> RDB </a> </li><li> <a href="/tags/aof/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-5"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> AOF </a> </li><li> <a href="/tags/cluster/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-6"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Cluster </a> </li><li> <a href="/tags/复习/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-7"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 复习 </a> </li> </ul>  <hr class="my-8 border-dashed"> <div data-pagefind-ignore class="my-8 grid grid-cols-1 gap-6 sm:grid-cols-2">  <a href="/posts/go/redis-event-loop-and-data-structures/" class="flex w-full justify-end gap-1 text-end hover:opacity-75 sm:col-start-2"> <div> <span>下一篇</span> <div class="text-accent/85 text-sm">从一条 GET 到大 Key 治理：Redis 8.4 事件循环与内存编码</div> </div> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M13 18l6-6M13 6l6 6" /></svg> </a> </div> </main> <footer class="app-layout mt-auto"> <div class="border-border flex flex-col items-center justify-between border-t py-6 sm:flex-row-reverse sm:py-4"> <div class="flex flex-wrap items-center gap-1"> <a href="https://github.com/julesChu12/blog-code" title="示例代码仓库" class="group inline-flex items-center gap-1 hover:text-accent p-2 hover:rotate-6 sm:p-1">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 scale-125 fill-transparent stroke-current stroke-2 opacity-90 group-hover:fill-transparent sm:scale-110" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" /></svg> <span class="sr-only">示例代码仓库</span>  </a> </div> <div class="my-2 flex flex-col items-center whitespace-nowrap sm:flex-row"> <span> &#169; 2026</span> <span class="hidden sm:inline">&nbsp;|&nbsp;</span> <span>保留所有权利。</span> </div> </div> </footer>   <script type="module">const c="theme",n="light",o="dark";function s(){const e=localStorage.getItem(c);return e||(window.matchMedia("(prefers-color-scheme: dark)").matches?o:n)}let t=window.__theme?.value??s();function a(){localStorage.setItem(c,t),m()}function m(){const e=document.firstElementChild;e?.setAttribute("data-theme",t),e?.classList.toggle("dark",t===o),document.querySelector("#theme-btn")?.setAttribute("aria-label",t===o?"切换至浅色":"切换至深色");const r=window.getComputedStyle(document.body).backgroundColor;document.querySelector("meta[name='theme-color']")?.setAttribute("content",r)}function d(){m(),document.querySelector("#theme-btn")?.addEventListener("click",()=>{t=t===n?o:n,a()})}d();document.addEventListener("astro:after-swap",d);document.addEventListener("astro:before-swap",e=>{const r=document.querySelector("meta[name='theme-color']")?.getAttribute("content");r&&e.newDocument.querySelector("meta[name='theme-color']")?.setAttribute("content",r)});window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",({matches:e})=>{t=e?o:n,a()});</script> </body> </html> <script data-astro-rerun>
+  function addHeadingLinks() {
+    const headings = Array.from(
+      document.querySelectorAll("h2, h3, h4, h5, h6")
+    );
+    for (const heading of headings) {
+      heading.classList.add("group");
+      const link = document.createElement("a");
+      link.className =
+        "heading-link ms-2 no-underline opacity-75 md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100";
+      link.href = "#" + heading.id;
+
+      const span = document.createElement("span");
+      span.ariaHidden = "true";
+      span.innerText = "#";
+      link.appendChild(span);
+      heading.appendChild(link);
+    }
+  }
+  addHeadingLinks();
+
+  function attachCopyButtons() {
+    const copyButtonLabel = "复制";
+    const codeBlocks = Array.from(document.querySelectorAll("pre"));
+
+    for (const codeBlock of codeBlocks) {
+      const wrapper = document.createElement("div");
+      wrapper.style.position = "relative";
+
+      const computedStyle = getComputedStyle(codeBlock);
+      const hasFileNameOffset =
+        computedStyle.getPropertyValue("--file-name-offset").trim() !== "";
+
+      const topClass = hasFileNameOffset
+        ? "top-(--file-name-offset)"
+        : "-top-3";
+
+      const copyButton = document.createElement("button");
+      copyButton.className = `copy-code absolute end-3 ${topClass} rounded bg-muted border border-muted px-2 py-1 text-xs leading-4 text-foreground font-medium`;
+      copyButton.innerHTML = copyButtonLabel;
+      codeBlock.setAttribute("tabindex", "0");
+      codeBlock.appendChild(copyButton);
+
+      codeBlock?.parentNode?.insertBefore(wrapper, codeBlock);
+      wrapper.appendChild(codeBlock);
+
+      copyButton.addEventListener("click", async () => {
+        await copyCode(codeBlock, copyButton);
+      });
+    }
+
+    async function copyCode(block, button) {
+      const code = block.querySelector("code");
+      const text = code?.innerText;
+
+      try {
+        await navigator.clipboard.writeText(text ?? "");
+        button.innerText = "已复制";
+      } catch {
+        button.innerText = "请手动复制";
+      }
+
+      setTimeout(() => {
+        button.innerText = copyButtonLabel;
+      }, 700);
+    }
+  }
+  attachCopyButtons();
+
+  /** Accessible image lightbox for article images. */
+  function initLightbox() {
+    const article = document.getElementById("article");
+    if (!article) return;
+
+    const prefersReducedMotion = () =>
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    let overlay = null;
+    let lastFocused = null;
+
+    // Defer attribute mutations so they don't push the LCP timestamp.
+    // Event listeners below use delegation and don't need the attributes to exist yet.
+    requestAnimationFrame(() => {
+      const images = Array.from(article.querySelectorAll("img"));
+      for (const image of images) {
+        if (image.closest("a")) continue;
+        image.setAttribute("role", "button");
+        image.setAttribute("tabindex", "0");
+        image.setAttribute("aria-haspopup", "dialog");
+        image.setAttribute(
+          "aria-label",
+          image.alt ? `放大图片：${image.alt}` : "放大图片"
+        );
+      }
+    });
+
+    function open(src, alt, trigger) {
+      if (overlay) return;
+      lastFocused = trigger ?? document.activeElement;
+
+      overlay = document.createElement("div");
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-label", alt ? `图片预览：${alt}` : "图片预览");
+      overlay.className =
+        "fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70 backdrop-blur-sm opacity-0 transition-opacity duration-200 motion-reduce:transition-none";
+
+      const closeButton = document.createElement("button");
+      closeButton.type = "button";
+      closeButton.setAttribute("aria-label", "关闭图片预览");
+      closeButton.className =
+        "absolute end-4 top-4 rounded p-2 text-3xl leading-none text-white";
+      closeButton.innerHTML = "&#10005;";
+      closeButton.addEventListener("click", close);
+
+      const image = document.createElement("img");
+      image.src = src;
+      image.alt = "";
+      image.className =
+        "max-h-[90dvh] max-w-[90dvw] cursor-default object-contain";
+
+      overlay.append(closeButton, image);
+      overlay.addEventListener("click", e => {
+        if (e.target === overlay && currentScale <= 1) close();
+      });
+
+      let currentScale = 1;
+      let translateX = 0;
+      let translateY = 0;
+      let initialDist = 0;
+      let initialScale = 1;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panStartTranslateX = 0;
+      let panStartTranslateY = 0;
+      let lastTapTime = 0;
+
+      function applyTransform() {
+        image.style.transform = `scale(${currentScale}) translate(${translateX}px, ${translateY}px)`;
+      }
+
+      function resetTransform() {
+        currentScale = 1;
+        translateX = 0;
+        translateY = 0;
+        image.style.transform = "";
+      }
+
+      overlay.addEventListener(
+        "touchstart",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            initialDist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            initialScale = currentScale;
+          } else if (t.length === 1) {
+            const now = Date.now();
+            if (now - lastTapTime < 300) {
+              e.preventDefault();
+              if (currentScale > 1) {
+                resetTransform();
+              } else {
+                currentScale = 2;
+                translateX = 0;
+                translateY = 0;
+                applyTransform();
+              }
+              lastTapTime = 0;
+              panStartX = t[0].clientX;
+              panStartY = t[0].clientY;
+              panStartTranslateX = translateX;
+              panStartTranslateY = translateY;
+            } else {
+              lastTapTime = now;
+              if (currentScale > 1) {
+                panStartX = t[0].clientX;
+                panStartY = t[0].clientY;
+                panStartTranslateX = translateX;
+                panStartTranslateY = translateY;
+              }
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener(
+        "touchmove",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            e.preventDefault();
+            const dist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            currentScale = Math.min(
+              4,
+              Math.max(1, initialScale * (dist / initialDist))
+            );
+            applyTransform();
+          } else if (t.length === 1) {
+            if (currentScale > 1) {
+              e.preventDefault();
+              translateX =
+                panStartTranslateX + (t[0].clientX - panStartX) / currentScale;
+              translateY =
+                panStartTranslateY + (t[0].clientY - panStartY) / currentScale;
+              const maxX = Math.max(
+                0,
+                (image.clientWidth - overlay.clientWidth / currentScale) / 2
+              );
+              const maxY = Math.max(
+                0,
+                (image.clientHeight - overlay.clientHeight / currentScale) / 2
+              );
+              translateX = Math.min(maxX, Math.max(-maxX, translateX));
+              translateY = Math.min(maxY, Math.max(-maxY, translateY));
+              applyTransform();
+            } else {
+              e.preventDefault();
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener("touchend", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      overlay.addEventListener("touchcancel", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      document.body.appendChild(overlay);
+      document.body.style.overflow = "hidden";
+      document.addEventListener("keydown", onKeyDown);
+      window.__closeLightbox = close;
+
+      requestAnimationFrame(() => overlay?.classList.add("opacity-100"));
+      closeButton.focus();
+    }
+
+    function close() {
+      if (!overlay) return;
+      const el = overlay;
+      overlay = null;
+      window.__closeLightbox = null;
+
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = "";
+      lastFocused?.focus();
+      lastFocused = null;
+
+      if (prefersReducedMotion()) {
+        el.remove();
+        return;
+      }
+      const remove = () => el.remove();
+      el.addEventListener("transitionend", remove, { once: true });
+      setTimeout(remove, 250); // fallback in case transitionend never fires
+      el.classList.remove("opacity-100");
+    }
+
+    function onKeyDown(e) {
+      if (e.key === "Escape") {
+        close();
+      } else if (e.key === "Tab") {
+        trapFocus(e);
+      }
+    }
+
+    // Keep keyboard focus inside the open dialog.
+    function trapFocus(e) {
+      if (!overlay) return;
+      const focusables = overlay.querySelectorAll(
+        'a[href], button, [tabindex]:not([tabindex="-1"])'
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+
+    function triggerFromEvent(e) {
+      const image = e.target.closest("img");
+      if (!image || !article.contains(image) || image.closest("a")) return null;
+      return image;
+    }
+
+    function activate(image) {
+      open(image.currentSrc || image.src, image.alt, image);
+    }
+
+    article.addEventListener("click", e => {
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+
+    article.addEventListener("keydown", e => {
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+  }
+  initLightbox();
+
+  if (!window.__lightboxSwapBound) {
+    window.__lightboxSwapBound = true;
+    document.addEventListener("astro:before-swap", () =>
+      window.__closeLightbox?.()
+    );
+  }
+
+  document.addEventListener("astro:after-swap", () =>
+    window.scrollTo({ left: 0, top: 0, behavior: "instant" })
+  );
+</script>
