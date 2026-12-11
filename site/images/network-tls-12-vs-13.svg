@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="TLS 1.2 与 TLS 1.3 握手对比（Excalidraw 手绘风）">
+  <defs>
+    <pattern id="hBlue" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#a5d8ff" stroke-width="3.2" opacity="0.68"/>
+    </pattern>
+    <pattern id="hGreen" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#b2f2bb" stroke-width="3.2" opacity="0.72"/>
+    </pattern>
+    <pattern id="hAmber" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#ffd8a8" stroke-width="3.2" opacity="0.75"/>
+    </pattern>
+    <pattern id="hPurple" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#d0bfff" stroke-width="3.2" opacity="0.72"/>
+    </pattern>
+    <filter id="sketch" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.025" numOctaves="2" result="noise" seed="7"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.6" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <marker id="vBlue" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#1971c2" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="vGreen" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#2f9e44" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="vPurple" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#7048e8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <style>
+    .hand { font-family: 'Virgil', 'Xiaolai SC', 'STKaiti', 'KaiTi', 'PingFang SC', cursive, sans-serif; }
+    .mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+  </style>
+
+  <rect width="1120" height="560" rx="12" fill="#ffffff"/>
+  <text x="560" y="38" text-anchor="middle" class="hand" font-size="22" font-weight="700" fill="#1e1e1e">首次完整握手：何时能发出支付请求？（RTT = 30ms）</text>
+
+  <!-- LEFT: TLS 1.2 -->
+  <g filter="url(#sketch)">
+    <rect x="30" y="62" width="516" height="378" rx="18" fill="#fffdf9" stroke="#e8590c" stroke-width="1.9" stroke-dasharray="8 6"/>
+    <rect x="58" y="108" width="120" height="40" rx="10" fill="url(#hBlue)" stroke="#1e1e1e" stroke-width="2"/>
+    <rect x="396" y="108" width="120" height="40" rx="10" fill="url(#hGreen)" stroke="#1e1e1e" stroke-width="2"/>
+  </g>
+  <text x="288" y="92" text-anchor="middle" class="hand" font-size="18" font-weight="700" fill="#d9480f">TLS 1.2 (ECDHE) · 2 RTT (60ms)</text>
+  <text x="118" y="133" text-anchor="middle" class="hand" font-size="15.5" font-weight="700" fill="#1e1e1e">Go 客户端</text>
+  <text x="456" y="133" text-anchor="middle" class="hand" font-size="15.5" font-weight="700" fill="#1e1e1e">支付服务端</text>
+
+  <line x1="118" y1="152" x2="118" y2="416" stroke="#adb5bd" stroke-width="2" stroke-dasharray="6 6"/>
+  <line x1="456" y1="152" x2="456" y2="416" stroke="#adb5bd" stroke-width="2" stroke-dasharray="6 6"/>
+
+  <!-- 4 trips -->
+  <path d="M124,186 Q288,180 448,198" stroke="#1971c2" stroke-width="2.2" fill="none" marker-end="url(#vBlue)"/>
+  <text x="286" y="176" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#1971c2">① ClientHello (空手问路，没带公钥)</text>
+
+  <path d="M450,236 Q288,232 126,248" stroke="#2f9e44" stroke-width="2.2" fill="none" marker-end="url(#vGreen)"/>
+  <text x="288" y="226" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#2b8a3e">② 服务端证书链 + 已签名的临时密钥参数</text>
+
+  <path d="M124,290 Q288,284 448,302" stroke="#1971c2" stroke-width="2.2" fill="none" marker-end="url(#vBlue)"/>
+  <text x="286" y="280" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#1971c2">③ 发临时 Pub_C + Finished (算出 K)</text>
+
+  <path d="M450,342 Q288,338 126,354" stroke="#7048e8" stroke-width="2.2" fill="none" marker-end="url(#vPurple)"/>
+  <text x="288" y="332" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#6741d9">④ 服务端 Encrypted Finished</text>
+
+  <g filter="url(#sketch)">
+    <rect x="134" y="376" width="308" height="44" rx="10" fill="url(#hPurple)" stroke="#6741d9" stroke-width="1.9"/>
+  </g>
+  <text x="288" y="403" text-anchor="middle" class="hand" font-size="15" font-weight="700" fill="#5f3dc4">60ms 后才能发：AES 加密 POST /pay</text>
+
+  <!-- RIGHT: TLS 1.3 -->
+  <g filter="url(#sketch)">
+    <rect x="574" y="62" width="516" height="378" rx="18" fill="#f7fef9" stroke="#2f9e44" stroke-width="2.1" stroke-dasharray="8 6"/>
+    <rect x="602" y="108" width="120" height="40" rx="10" fill="url(#hBlue)" stroke="#1e1e1e" stroke-width="2"/>
+    <rect x="940" y="108" width="120" height="40" rx="10" fill="url(#hGreen)" stroke="#1e1e1e" stroke-width="2"/>
+  </g>
+  <text x="832" y="92" text-anchor="middle" class="hand" font-size="18" font-weight="700" fill="#2b8a3e">TLS 1.3 (ECDHE，无重试) · 1 RTT (30ms)</text>
+  <text x="662" y="133" text-anchor="middle" class="hand" font-size="15.5" font-weight="700" fill="#1e1e1e">Go 客户端</text>
+  <text x="1000" y="133" text-anchor="middle" class="hand" font-size="15.5" font-weight="700" fill="#1e1e1e">支付服务端</text>
+
+  <line x1="662" y1="152" x2="662" y2="416" stroke="#adb5bd" stroke-width="2" stroke-dasharray="6 6"/>
+  <line x1="1000" y1="152" x2="1000" y2="416" stroke="#adb5bd" stroke-width="2" stroke-dasharray="6 6"/>
+
+  <!-- 2 trips -->
+  <path d="M668,194 Q832,186 992,206" stroke="#1971c2" stroke-width="2.4" fill="none" marker-end="url(#vBlue)"/>
+  <text x="830" y="182" text-anchor="middle" class="hand" font-size="14.5" font-weight="700" fill="#1971c2">① ClientHello + 直接押注带上 Pub_C!</text>
+
+  <g filter="url(#sketch)">
+    <rect x="868" y="216" width="198" height="40" rx="10" fill="url(#hAmber)" stroke="#d9480f" stroke-width="1.6"/>
+  </g>
+  <text x="967" y="241" text-anchor="middle" class="hand" font-size="13.5" font-weight="700" fill="#d9480f">当场集齐公钥，立刻算出 K!</text>
+
+  <path d="M994,288 Q832,282 670,300" stroke="#7048e8" stroke-width="2.4" fill="none" marker-end="url(#vPurple)"/>
+  <text x="832" y="276" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#6741d9">② Pub_S + 加密{证书 + 签名 + Finished}</text>
+
+  <path d="M668,348 Q832,340 992,360" stroke="#2f9e44" stroke-width="2.6" fill="none" marker-end="url(#vGreen)"/>
+  <text x="830" y="336" text-anchor="middle" class="hand" font-size="15" font-weight="700" fill="#2b8a3e">③ 30ms 立刻打包发出：Finished + POST /pay!</text>
+
+  <g filter="url(#sketch)">
+    <rect x="676" y="376" width="312" height="44" rx="10" fill="url(#hGreen)" stroke="#2f9e44" stroke-width="1.9"/>
+  </g>
+  <text x="832" y="403" text-anchor="middle" class="hand" font-size="15" font-weight="700" fill="#2b8a3e">省 1 个 RTT · 证书消息已加密</text>
+
+  <!-- Bottom note -->
+  <g filter="url(#sketch)">
+    <rect x="30" y="458" width="1060" height="80" rx="14" fill="url(#hAmber)" stroke="#1e1e1e" stroke-width="2"/>
+  </g>
+  <text x="54" y="488" class="hand" font-size="16" font-weight="700" fill="#1e1e1e">ECDHE 提供前向安全：日后泄露证书私钥，不足以恢复这次交换的临时秘密。</text>
+  <text x="54" y="518" class="hand" font-size="14.5" fill="#343a40">TLS 1.3 的 CertificateVerify 签名覆盖握手上下文和此前记录的摘要。此图不含纯 PSK 恢复和 0-RTT 早期数据。</text>
+</svg>

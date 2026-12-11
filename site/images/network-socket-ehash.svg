@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 680" width="1120" height="680" role="img" aria-label="Go 服务端 Socket、FD 与内核四元组哈希表全链路（Excalidraw 手绘风）">
+  <defs>
+    <!-- Excalidraw signature pastel hachure patterns -->
+    <pattern id="hBlue" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#a5d8ff" stroke-width="3.2" opacity="0.65"/>
+    </pattern>
+    <pattern id="hAmber" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#ffd8a8" stroke-width="3.2" opacity="0.72"/>
+    </pattern>
+    <pattern id="hGreen" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#b2f2bb" stroke-width="3.2" opacity="0.72"/>
+    </pattern>
+    <pattern id="hPurple" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#d0bfff" stroke-width="3.2" opacity="0.65"/>
+    </pattern>
+    <pattern id="hRed" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#ffc9c9" stroke-width="3.2" opacity="0.72"/>
+    </pattern>
+
+    <!-- Subtle hand-drawn wobble filter -->
+    <filter id="sketch" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.025" numOctaves="2" result="noise" seed="3"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.6" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+
+    <!-- Open hand-drawn V arrowheads -->
+    <marker id="vInk" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="vBlue" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#1971c2" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="vGreen" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#2f9e44" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="vAmber" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#e8590c" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <style>
+    .hand { font-family: 'Virgil', 'Xiaolai SC', 'STKaiti', 'KaiTi', 'PingFang SC', cursive, sans-serif; }
+    .mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+    .ink { stroke: #1e1e1e; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+    .dashed { stroke: #868e96; stroke-width: 1.8; stroke-dasharray: 8 7; stroke-linecap: round; fill: none; }
+  </style>
+
+  <!-- Clean white Excalidraw canvas -->
+  <rect width="1120" height="680" rx="12" fill="#ffffff"/>
+
+  <!-- Whiteboard Title -->
+  <text x="560" y="38" text-anchor="middle" class="hand" font-size="22" font-weight="700" fill="#1e1e1e">Go 服务端 Socket、FD 与内核四元组怎么配合？</text>
+
+  <!-- Zone 1: User Space -->
+  <g filter="url(#sketch)">
+    <rect x="34" y="62" width="366" height="156" rx="18" fill="#f8fbff" stroke="#74c0fc" stroke-width="2" stroke-dasharray="9 6"/>
+  </g>
+  <text x="54" y="88" class="hand" font-size="15" font-weight="700" fill="#1971c2">用户态 · Go 进程 (PID 4201)</text>
+
+  <!-- Go Goroutine Box -->
+  <g filter="url(#sketch)">
+    <rect x="64" y="106" width="310" height="92" rx="14" fill="url(#hBlue)" stroke="#1e1e1e" stroke-width="2.1"/>
+  </g>
+  <text x="219" y="138" text-anchor="middle" class="hand" font-size="17" font-weight="700" fill="#1e1e1e">Go 业务协程 (G)</text>
+  <text x="219" y="164" text-anchor="middle" class="mono" font-size="13.5" fill="#1971c2">conn.Read(buf) / conn.Write()</text>
+  <text x="219" y="186" text-anchor="middle" class="hand" font-size="13" fill="#495057">只捏着一个整数 FD，不直接碰网卡</text>
+
+  <rect x="446" y="62" width="640" height="156" rx="18" fill="#fffdf7" stroke="#ffc078" stroke-width="2" stroke-dasharray="9 6"/>
+  <text x="466" y="88" class="hand" font-size="15" font-weight="700" fill="#d9480f">内核态 · 属于该进程的文件描述符表</text>
+  <!-- fd_array Box -->
+  <g filter="url(#sketch)">
+    <rect x="466" y="104" width="584" height="96" rx="14" fill="#ffffff" stroke="#1e1e1e" stroke-width="2.1"/>
+    <rect x="486" y="138" width="160" height="46" rx="9" fill="#f1f3f5" stroke="#1e1e1e" stroke-width="1.8"/>
+    <rect x="668" y="138" width="176" height="46" rx="9" fill="url(#hBlue)" stroke="#1971c2" stroke-width="2.2"/>
+    <rect x="866" y="138" width="164" height="46" rx="9" fill="#f1f3f5" stroke="#1e1e1e" stroke-width="1.8"/>
+  </g>
+  <text x="486" y="128" class="hand" font-size="16" font-weight="700" fill="#1e1e1e">按 FD 查找表项</text>
+  <text x="1030" y="127" text-anchor="end" class="hand" font-size="13.5" font-weight="700" fill="#e8590c">← 受 ulimit -n 限制</text>
+  <text x="566" y="159" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#1e1e1e">FD=3</text>
+  <text x="566" y="176" text-anchor="middle" class="hand" font-size="12" fill="#495057">listen (:8080)</text>
+  <text x="756" y="159" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#1864ab">FD=10 → #A</text>
+  <text x="756" y="176" text-anchor="middle" class="hand" font-size="12" fill="#1971c2">张三 (仍是 :8080)</text>
+  <text x="948" y="159" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#1e1e1e">FD=11 → #B</text>
+  <text x="948" y="176" text-anchor="middle" class="hand" font-size="12" fill="#495057">李四 (仍是 :8080)</text>
+
+  <!-- Arrow G -> fd_array -->
+  <path d="M376,152 Q420,144 460,152" stroke="#1971c2" stroke-width="2.1" fill="none" marker-end="url(#vBlue)"/>
+
+  <!-- Zone 2: Kernel Space -->
+  <g filter="url(#sketch)">
+    <rect x="34" y="256" width="1052" height="248" rx="18" fill="#fffdf7" stroke="#ffc078" stroke-width="2" stroke-dasharray="9 6"/>
+  </g>
+  <text x="54" y="282" class="hand" font-size="15" font-weight="700" fill="#d9480f">Linux 内核态内存 (Kernel RAM)</text>
+
+  <!-- epoll box -->
+  <g filter="url(#sketch)">
+    <rect x="64" y="310" width="234" height="162" rx="14" fill="url(#hGreen)" stroke="#1e1e1e" stroke-width="2.1"/>
+  </g>
+  <text x="181" y="346" text-anchor="middle" class="hand" font-size="17" font-weight="700" fill="#1e1e1e">epoll 就绪队列</text>
+  <text x="181" y="376" text-anchor="middle" class="mono" font-size="13.5" fill="#2b8a3e">[ FD=10 可读! ]</text>
+  <text x="181" y="408" text-anchor="middle" class="hand" font-size="13.5" fill="#495057">rx 缓冲区一有数据</text>
+  <text x="181" y="430" text-anchor="middle" class="hand" font-size="13.5" fill="#495057">内核报告可读事件</text>
+  <text x="181" y="452" text-anchor="middle" class="hand" font-size="13.5" fill="#2b8a3e">运行时调度等待的协程</text>
+
+  <!-- ehash hash table -->
+  <g filter="url(#sketch)">
+    <rect x="344" y="302" width="376" height="178" rx="14" fill="url(#hAmber)" stroke="#1e1e1e" stroke-width="2.2"/>
+    <rect x="362" y="348" width="340" height="40" rx="8" fill="#ffffff" stroke="#e8590c" stroke-width="1.9"/>
+    <rect x="362" y="398" width="340" height="38" rx="8" fill="#ffffff" stroke="#868e96" stroke-width="1.5"/>
+  </g>
+  <text x="532" y="330" text-anchor="middle" class="hand" font-size="17" font-weight="700" fill="#1e1e1e">已建立连接哈希表 ehash</text>
+  <text x="532" y="373" text-anchor="middle" class="mono" font-size="12.5" font-weight="700" fill="#d9480f">(114.1.1.1:50001 → :8080) ⇒ #A</text>
+  <text x="532" y="422" text-anchor="middle" class="mono" font-size="12.5" fill="#495057">(114.1.1.2:50001 → :8080) ⇒ #B</text>
+  <text x="532" y="464" text-anchor="middle" class="hand" font-size="13.5" font-weight="700" fill="#d9480f">同端口 50001 / :8080，源 IP 不同就不冲突!</text>
+
+  <!-- tcp_sock entity -->
+  <g filter="url(#sketch)">
+    <rect x="768" y="302" width="286" height="178" rx="14" fill="#ffffff" stroke="#1e1e1e" stroke-width="2.2"/>
+    <rect x="788" y="352" width="246" height="44" rx="9" fill="url(#hGreen)" stroke="#2f9e44" stroke-width="1.8"/>
+    <rect x="788" y="410" width="246" height="44" rx="9" fill="url(#hBlue)" stroke="#1971c2" stroke-width="1.8"/>
+  </g>
+  <text x="911" y="330" text-anchor="middle" class="hand" font-size="16.5" font-weight="700" fill="#1e1e1e">tcp_sock #A</text>
+  <text x="911" y="379" text-anchor="middle" class="hand" font-size="14.5" font-weight="700" fill="#2b8a3e">rx 接收缓冲（转储来包）</text>
+  <text x="911" y="437" text-anchor="middle" class="hand" font-size="14.5" font-weight="700" fill="#1864ab">tx 发送缓冲（暂存回包）</text>
+
+  <!-- Vertical connecting hand-drawn curved arrows -->
+  <!-- Direction 1: FD=10 -> tcp_sock #A -->
+  <path d="M776,188 C810,234 865,246 896,298" stroke="#1971c2" stroke-width="2.3" fill="none" marker-end="url(#vBlue)"/>
+  <text x="955" y="242" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#1971c2">① Go 写/读顺着 FD 往下找</text>
+
+  <!-- epoll -> G#1 wakeup -->
+  <path d="M181,306 C176,262 184,234 196,204" stroke="#2f9e44" stroke-width="2.3" fill="none" marker-end="url(#vGreen)"/>
+  <text x="278" y="242" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#2b8a3e">③ epoll 叫醒 Go 读取</text>
+
+  <!-- ehash -> tcp_sock #A -->
+  <path d="M722,374 Q744,368 764,374" stroke="#e8590c" stroke-width="2.3" fill="none" marker-end="url(#vAmber)"/>
+
+  <!-- tcp_sock rx -> epoll callback -->
+  <path d="M786,388 C750,492 350,502 276,474" stroke="#2f9e44" stroke-width="1.9" stroke-dasharray="6 5" fill="none" marker-end="url(#vGreen)"/>
+
+  <!-- Zone 3: NIC & Clients -->
+  <g filter="url(#sketch)">
+    <rect x="64" y="556" width="276" height="84" rx="14" fill="url(#hGreen)" stroke="#1e1e1e" stroke-width="2.1"/>
+    <rect x="410" y="556" width="310" height="84" rx="14" fill="#ffffff" stroke="#1e1e1e" stroke-width="2.2"/>
+    <rect x="786" y="556" width="268" height="84" rx="14" fill="#f8f9fa" stroke="#868e96" stroke-width="1.9"/>
+  </g>
+  <text x="202" y="590" text-anchor="middle" class="hand" font-size="16" font-weight="700" fill="#1e1e1e">客户端 张三</text>
+  <text x="202" y="616" text-anchor="middle" class="mono" font-size="13" fill="#2b8a3e">114.1.1.1:50001</text>
+
+  <text x="565" y="590" text-anchor="middle" class="hand" font-size="16.5" font-weight="700" fill="#1e1e1e">网卡 NIC + DMA 搬运</text>
+  <text x="565" y="616" text-anchor="middle" class="hand" font-size="13.5" fill="#495057">DMA 收包，交由协议栈处理</text>
+
+  <text x="920" y="590" text-anchor="middle" class="hand" font-size="16" font-weight="700" fill="#495057">客户端 李四</text>
+  <text x="920" y="616" text-anchor="middle" class="mono" font-size="13" fill="#495057">114.1.1.2:50001</text>
+
+  <!-- Client -> NIC -> ehash arrows -->
+  <path d="M342,598 Q376,592 404,598" stroke="#2f9e44" stroke-width="2.3" fill="none" marker-end="url(#vGreen)"/>
+  <path d="M555,552 C550,524 544,504 538,484" stroke="#e8590c" stroke-width="2.3" fill="none" marker-end="url(#vAmber)"/>
+  <text x="688" y="532" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#d9480f">② 流量进来拆四元组 → 查表交给对应连接</text>
+</svg>

@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 490" width="1120" height="490" role="img" aria-label="熔断器三态机与舱壁隔离（Excalidraw 手绘风）">
+  <defs>
+    <pattern id="hGreen" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#b2f2bb" stroke-width="3.2" opacity="0.75"/>
+    </pattern>
+    <pattern id="hRed" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#ffc9c9" stroke-width="3.2" opacity="0.78"/>
+    </pattern>
+    <pattern id="hAmber" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#ffd8a8" stroke-width="3.2" opacity="0.78"/>
+    </pattern>
+    <pattern id="hBlue" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(42)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#a5d8ff" stroke-width="3.2" opacity="0.72"/>
+    </pattern>
+    <filter id="sketch" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.025" numOctaves="2" result="noise" seed="11"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.6" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <marker id="vRed" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#e03131" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="vGreen" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#2f9e44" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="vAmber" viewBox="0 0 14 14" refX="11" refY="7" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+      <path d="M2,2 L11,7 L2,12" fill="none" stroke="#e8590c" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <style>
+    .hand { font-family: 'Virgil', 'Xiaolai SC', 'STKaiti', 'KaiTi', 'PingFang SC', cursive, sans-serif; }
+  </style>
+
+  <rect width="1120" height="490" rx="12" fill="#ffffff"/>
+  <text x="560" y="38" text-anchor="middle" class="hand" font-size="22" font-weight="700" fill="#1e1e1e">防级联雪崩两板斧：熔断器三态机 + 舱壁隔离</text>
+
+  <!-- LEFT: CIRCUIT BREAKER -->
+  <g filter="url(#sketch)">
+    <rect x="28" y="62" width="516" height="400" rx="18" fill="#fcfdff" stroke="#74c0fc" stroke-width="2" stroke-dasharray="8 6"/>
+    <!-- CLOSED -->
+    <rect x="164" y="112" width="244" height="70" rx="16" fill="url(#hGreen)" stroke="#1e1e1e" stroke-width="2.2"/>
+    <!-- OPEN -->
+    <rect x="48" y="294" width="206" height="82" rx="16" fill="url(#hRed)" stroke="#1e1e1e" stroke-width="2.2"/>
+    <!-- HALF-OPEN -->
+    <rect x="318" y="294" width="206" height="82" rx="16" fill="url(#hAmber)" stroke="#1e1e1e" stroke-width="2.2"/>
+  </g>
+
+  <text x="286" y="92" text-anchor="middle" class="hand" font-size="17.5" font-weight="700" fill="#1971c2">① 熔断器三态机（守在调用出口）</text>
+
+  <text x="286" y="143" text-anchor="middle" class="hand" font-size="17" font-weight="700" fill="#1e1e1e">CLOSED（正常）</text>
+  <text x="286" y="168" text-anchor="middle" class="hand" font-size="13.5" fill="#2b8a3e">全量放行 · 统计失败次数</text>
+
+  <text x="151" y="326" text-anchor="middle" class="hand" font-size="17" font-weight="700" fill="#c92a2a">OPEN（跳闸）</text>
+  <text x="151" y="352" text-anchor="middle" class="hand" font-size="13.5" fill="#495057">本地快速失败</text>
+
+  <text x="421" y="326" text-anchor="middle" class="hand" font-size="16.5" font-weight="700" fill="#d9480f">HALF-OPEN（半开）</text>
+  <text x="421" y="352" text-anchor="middle" class="hand" font-size="13.5" fill="#495057">放行 1 个探测请求</text>
+
+  <!-- State arrows -->
+  <path d="M190,184 Q138,226 144,288" stroke="#e03131" stroke-width="2.3" fill="none" marker-end="url(#vRed)"/>
+  <text x="104" y="242" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#e03131">连错达阈值</text>
+
+  <path d="M258,320 Q288,312 314,320" stroke="#e8590c" stroke-width="2.3" fill="none" marker-end="url(#vAmber)"/>
+  <text x="286" y="308" text-anchor="middle" class="hand" font-size="13" font-weight="700" fill="#d9480f">冷却到期</text>
+
+  <path d="M314,358 Q288,366 258,358" stroke="#e03131" stroke-width="2.1" stroke-dasharray="6 5" fill="none" marker-end="url(#vRed)"/>
+  <text x="286" y="384" text-anchor="middle" class="hand" font-size="13" font-weight="700" fill="#e03131">探活失败</text>
+
+  <path d="M430,290 Q438,226 384,184" stroke="#2f9e44" stroke-width="2.3" fill="none" marker-end="url(#vGreen)"/>
+  <text x="468" y="242" text-anchor="middle" class="hand" font-size="14" font-weight="700" fill="#2b8a3e">探活成功!</text>
+
+  <text x="286" y="432" text-anchor="middle" class="hand" font-size="14" fill="#495057">跳闸后，上一轮请求的结果不再改变当前状态。</text>
+
+  <!-- RIGHT: BULKHEAD -->
+  <g filter="url(#sketch)">
+    <rect x="576" y="62" width="516" height="400" rx="18" fill="#f7fef9" stroke="#69db7c" stroke-width="2" stroke-dasharray="8 6"/>
+    <!-- Without bulkhead -->
+    <rect x="602" y="110" width="464" height="120" rx="14" fill="#fff5f5" stroke="#e03131" stroke-width="1.9"/>
+    <rect x="622" y="152" width="76" height="36" rx="8" fill="url(#hRed)" stroke="#1e1e1e" stroke-width="1.7"/>
+    <rect x="708" y="152" width="76" height="36" rx="8" fill="url(#hRed)" stroke="#1e1e1e" stroke-width="1.7"/>
+    <rect x="794" y="152" width="76" height="36" rx="8" fill="url(#hRed)" stroke="#1e1e1e" stroke-width="1.7"/>
+    <rect x="880" y="152" width="166" height="36" rx="8" fill="#ffffff" stroke="#e03131" stroke-width="1.7" stroke-dasharray="5 4"/>
+
+    <!-- With bulkhead -->
+    <rect x="602" y="250" width="464" height="192" rx="14" fill="#ffffff" stroke="#2f9e44" stroke-width="2.1"/>
+    <rect x="622" y="290" width="424" height="58" rx="10" fill="#fff5f5" stroke="#e03131" stroke-width="1.6"/>
+    <rect x="622" y="362" width="424" height="62" rx="10" fill="url(#hGreen)" stroke="#2f9e44" stroke-width="1.9"/>
+  </g>
+
+  <text x="834" y="92" text-anchor="middle" class="hand" font-size="17.5" font-weight="700" fill="#2b8a3e">② 舱壁隔离（像轮船水密隔舱）</text>
+
+  <text x="622" y="138" class="hand" font-size="15.5" font-weight="700" fill="#c92a2a">无隔舱：推荐与支付共用一个并发池</text>
+  <text x="660" y="175" text-anchor="middle" class="hand" font-size="13.5" font-weight="700" fill="#c92a2a">推荐卡</text>
+  <text x="746" y="175" text-anchor="middle" class="hand" font-size="13.5" font-weight="700" fill="#c92a2a">推荐卡</text>
+  <text x="832" y="175" text-anchor="middle" class="hand" font-size="13.5" font-weight="700" fill="#c92a2a">推荐卡</text>
+  <text x="963" y="175" text-anchor="middle" class="hand" font-size="13.5" font-weight="700" fill="#c92a2a">支付抢不到槽 → 雪崩!</text>
+  <text x="622" y="214" class="hand" font-size="13.5" fill="#495057">慢请求持续占槽，支付也可能排队</text>
+
+  <text x="622" y="278" class="hand" font-size="15.5" font-weight="700" fill="#2b8a3e">按依赖分配并发槽位</text>
+  <text x="638" y="314" class="hand" font-size="14.5" font-weight="700" fill="#c92a2a">隔舱 A · 非核心推荐（死限 3 槽）</text>
+  <text x="638" y="336" class="hand" font-size="13.5" fill="#495057">3 槽占满后，第 4 个起立刻走「空列表降级」</text>
+
+  <text x="638" y="388" class="hand" font-size="15" font-weight="700" fill="#1e1e1e">隔舱 B · 核心支付下单（独享 10 槽）</text>
+  <text x="638" y="411" class="hand" font-size="14" font-weight="700" fill="#2b8a3e">推荐请求无法占用下单的 10 个槽位</text>
+</svg>
