@@ -1,0 +1,880 @@
+<!DOCTYPE html><html dir="ltr" lang="zh-CN" class="overflow-y-scroll scroll-smooth"> <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="canonical" href="https://blog.yunmengspace.com/posts/go/mq-ordering-delay-rebalance-and-backlog/"><meta name="generator" content="Astro v6.4.2"><!-- Primary meta --><title>从乱序毒丸到千万积压：重新理解消息队列消费治理 | 开发与阅读</title><meta name="title" content="从乱序毒丸到千万积压：重新理解消息队列消费治理 | 开发与阅读"><meta name="description" content="承接上篇可靠性底座，围绕订单保序、15 分钟延迟关单的时间轮底层、异常分类与死信队列、K8s 发版 Rebalance 抖动、千万级积压 4 步应急与 Go 常驻优雅停机，结合 Kafka 3.9 与 Go 1.25 (-race) 实测记录生产消费治理细节。"><meta name="author" content="博主"><link rel="sitemap" href="/sitemap-index.xml"><!-- Open Graph --><meta property="og:type" content="website"><meta property="og:site_name" content="开发与阅读"><meta property="og:title" content="从乱序毒丸到千万积压：重新理解消息队列消费治理 | 开发与阅读"><meta property="og:description" content="承接上篇可靠性底座，围绕订单保序、15 分钟延迟关单的时间轮底层、异常分类与死信队列、K8s 发版 Rebalance 抖动、千万级积压 4 步应急与 Go 常驻优雅停机，结合 Kafka 3.9 与 Go 1.25 (-race) 实测记录生产消费治理细节。"><meta property="og:url" content="https://blog.yunmengspace.com/posts/go/mq-ordering-delay-rebalance-and-backlog/"><meta property="og:image" content="https://blog.yunmengspace.com/og.png"><!-- Twitter / X --><meta property="twitter:card" content="summary_large_image"><meta property="twitter:url" content="https://blog.yunmengspace.com/posts/go/mq-ordering-delay-rebalance-and-backlog/"><meta property="twitter:title" content="从乱序毒丸到千万积压：重新理解消息队列消费治理 | 开发与阅读"><meta property="twitter:description" content="承接上篇可靠性底座，围绕订单保序、15 分钟延迟关单的时间轮底层、异常分类与死信队列、K8s 发版 Rebalance 抖动、千万级积压 4 步应急与 Go 常驻优雅停机，结合 Kafka 3.9 与 Go 1.25 (-race) 实测记录生产消费治理细节。"><meta property="twitter:image" content="https://blog.yunmengspace.com/og.png"><!-- RSS autodiscovery --><link rel="alternate" type="application/rss+xml" title="开发与阅读" href="https://blog.yunmengspace.com/rss.xml"><!-- Filled at runtime by theme.ts to match the current background colour --><meta name="theme-color" content=""><!-- Extra head content injected by child layouts (e.g. JSON-LD, article meta) -->  <meta property="og:type" content="article"> <meta property="article:published_time" content="2026-12-11T06:10:00.000Z"><script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"从乱序毒丸到千万积压：重新理解消息队列消费治理 | 开发与阅读","datePublished":"2026-12-11T06:10:00.000Z","author":[{"@type":"Person","name":"博主"}]}</script> <!--
+      Inline FOUC-prevention script: sets data-theme on <html> before
+      the browser paints. Runs synchronously, no defer/async.
+    --><script>
+      (function () {
+        const stored = localStorage.getItem("theme");
+        const prefersDark = window.matchMedia(
+          "(prefers-color-scheme: dark)"
+        ).matches;
+        const theme = stored ?? (prefersDark ? "dark" : "light");
+        const root = document.firstElementChild;
+        root?.setAttribute("data-theme", theme);
+        root?.classList.toggle("dark", theme === "dark");
+        // Expose value so theme.ts can skip re-detection.
+        window.__theme = { value: theme };
+      })();
+    </script><meta name="astro-view-transitions-enabled" content="true"><meta name="astro-view-transitions-fallback" content="animate"><script type="module" src="/_astro/ClientRouter.astro_astro_type_script_index_0_lang.CAqDO0tx.js"></script><link rel="stylesheet" href="/_astro/Footer.DBi13Lza.css">
+<style>@keyframes astroFadeInOut{0%{opacity:1}to{opacity:0}}@keyframes astroFadeIn{0%{opacity:0;mix-blend-mode:plus-lighter}to{opacity:1;mix-blend-mode:plus-lighter}}@keyframes astroFadeOut{0%{opacity:1;mix-blend-mode:plus-lighter}to{opacity:0;mix-blend-mode:plus-lighter}}@keyframes astroSlideFromRight{0%{transform:translate(100%)}}@keyframes astroSlideFromLeft{0%{transform:translate(-100%)}}@keyframes astroSlideToRight{to{transform:translate(100%)}}@keyframes astroSlideToLeft{to{transform:translate(-100%)}}@media(prefers-reduced-motion){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}[data-astro-transition-scope]{animation:none!important}}
+</style><style>[data-astro-transition-scope="astro-36ssibgs-1"] { view-transition-name: mq; }@layer astro { ::view-transition-old(mq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(mq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(mq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(mq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-2"] { view-transition-name: kafka; }@layer astro { ::view-transition-old(kafka) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(kafka) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(kafka) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(kafka) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-3"] { view-transition-name: rocketmq; }@layer astro { ::view-transition-old(rocketmq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(rocketmq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(rocketmq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(rocketmq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-4"] { view-transition-name: \65F6\95F4\8F6E; }@layer astro { ::view-transition-old(\65F6\95F4\8F6E) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\65F6\95F4\8F6E) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\65F6\95F4\8F6E) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\65F6\95F4\8F6E) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-5"] { view-transition-name: rebalance; }@layer astro { ::view-transition-old(rebalance) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(rebalance) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(rebalance) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(rebalance) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-6"] { view-transition-name: \6B7B\4FE1\961F\5217; }@layer astro { ::view-transition-old(\6B7B\4FE1\961F\5217) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\6B7B\4FE1\961F\5217) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\6B7B\4FE1\961F\5217) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\6B7B\4FE1\961F\5217) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-7"] { view-transition-name: k8s; }@layer astro { ::view-transition-old(k8s) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(k8s) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(k8s) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(k8s) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-8"] { view-transition-name: go; }@layer astro { ::view-transition-old(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-8"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-8"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-8"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-8"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-8"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-8"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-8"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-8"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-9"] { view-transition-name: \590D\4E60; }@layer astro { ::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-9"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-9"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-9"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-9"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-9"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-9"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-9"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-9"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style></head> <body class="bg-background font-app text-foreground selection:bg-accent/75 selection:text-accent-foreground flex min-h-svh flex-col">    <a id="skip-to-content" href="#main-content" class="bg-background text-accent absolute inset-s-16 -top-full z-50 px-3 py-2 backdrop-blur-lg transition-all focus:top-4"> 跳转到正文 </a> <header class="app-layout flex flex-col items-center justify-between sm:flex-row"> <div class="border-border bg-background relative flex w-full items-baseline justify-between border-b py-4 sm:items-center sm:py-6"> <a href="/" class="absolute py-1 text-xl leading-8 font-semibold whitespace-nowrap sm:static sm:my-auto sm:text-2xl sm:leading-none"> 开发与阅读 </a> <nav id="nav-menu" class="flex w-full flex-col items-center sm:ms-2 sm:flex-row sm:justify-end sm:space-x-4 sm:py-0"> <button id="menu-btn" class="focus-outline self-end p-2 sm:hidden" aria-label="打开菜单" aria-expanded="false" aria-controls="menu-items" data-label-open="打开菜单" data-label-close="关闭菜单"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden" viewBox="0 0 24 24" id="close-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M18 6 6 18M6 6l12 12" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="icon icon-tabler icons-tabler-outline icon-tabler-menu-deep" viewBox="0 0 24 24" id="menu-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 6h16M7 12h13M10 18h10" /></svg> </button> <ul id="menu-items" class="[&>li>a]:hover:text-accent mt-4 hidden w-44 grid-cols-2 place-content-center gap-2 sm:mt-0 sm:flex sm:w-auto sm:gap-x-5 sm:gap-y-0 sm:[&>li]:h-8 [&>li>a]:block [&>li>a]:px-4 [&>li>a]:py-3 [&>li>a]:text-center [&>li>a]:font-medium sm:[&>li>a]:px-2 sm:[&>li>a]:py-1"> <li class="col-span-2"> <a href="/posts/" class="active-nav"> 文章 </a> </li> <li class="col-span-2"> <a href="/categories/">
+栏目
+</a> </li> <li class="col-span-2"> <a href="/about/"> 关于 </a> </li> <li class="col-span-2"> <a href="/archives/" title="归档" aria-label="归档" class="group inline-flex items-center gap-1 hover:text-accent focus-outline flex size-full justify-center p-3 sm:relative sm:size-8 sm:p-0">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden sm:absolute sm:top-1/2 sm:left-1/2 sm:block sm:size-6 sm:-translate-x-1/2 sm:-translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v0a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4" /></svg> <span class="sm:sr-only">归档</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <a href="/search/" title="搜索" aria-label="搜索" class="group inline-flex items-center gap-1 hover:text-accent focus-outline relative size-8">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-1/2 left-1/2 size-6 -translate-x-1/2 -translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M21 21l-6-6" /></svg> <span class="sr-only">搜索</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <button id="theme-btn" class="focus-outline hover:[&>svg]:stroke-accent relative size-12 p-4 sm:size-8" title="切换深浅色" aria-label="auto" aria-live="polite"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 3h.393a7.5 7.5 0 0 0 7.92 12.446A9 9 0 1 1 12 2.992z" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M14.828 14.828a4 4 0 1 0-5.656-5.656 4 4 0 0 0 5.656 5.656M6.343 17.657l-1.414 1.414M6.343 6.343 4.929 4.929M17.657 6.343l1.414-1.414M17.657 17.657l1.414 1.414M4 12H2M12 4V2M20 12h2M12 20v2" /></svg> </button> </li> </ul> </nav> </div> </header> <script type="module">function c(){const e=document.querySelector("#menu-btn"),t=document.querySelector("#menu-items"),n=document.querySelector("#menu-icon"),s=document.querySelector("#close-icon");if(!e||!t||!n||!s)return;const a=e.dataset.labelOpen??"Open menu",l=e.dataset.labelClose??"Close menu";e.addEventListener("click",()=>{const o=e.getAttribute("aria-expanded")==="true";e.setAttribute("aria-expanded",o?"false":"true"),e.setAttribute("aria-label",o?a:l),t.classList.toggle("hidden"),t.classList.toggle("grid"),n.classList.toggle("hidden"),s.classList.toggle("hidden")})}c();document.addEventListener("astro:after-swap",c);</script> <div class="app-layout flex items-center justify-start"><a id="back-button" href="/" class="group inline-flex items-center gap-1 hover:text-accent focus-outline hover:text-foreground/75 -ms-2 mt-8 mb-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="m15 6-6 6 6 6" /></svg><span>返回列表</span> </a></div><script type="module">function o(){const t=document.querySelector("#back-button"),e=sessionStorage.getItem("backUrl");e&&t&&(t.href=e)}document.addEventListener("astro:page-load",o);o();</script> <main id="main-content" class="app-layout" data-pagefind-body> <a href="/categories/go/" class="text-accent mb-4 block w-fit text-sm font-medium" data-pagefind-filter="栏目"> Go </a>  <h1 style="view-transition-name:u004eceu004e71u005e8fu006bd2u004e38u005230u005343u004e07u0079efu00538bu00ff1au0091cdu0065b0u007406u0089e3u006d88u00606fu00961fu005217u006d88u008d39u006cbbu007406" class="text-foreground inline-block text-2xl leading-snug font-bold sm:text-3xl"> 从乱序毒丸到千万积压：重新理解消息队列消费治理 </h1> <div class="my-2 flex flex-wrap items-center gap-x-2 gap-y-1"> <div class="text-muted-foreground flex items-center gap-x-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 min-w-5.5" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM16 3v4M8 3v4M4 11h16M7 14h.013M10.01 14h.005M13.01 14h.005M16.015 14h.005M13.015 17h.005M7.01 17h.005M10.01 17h.005" /></svg>  <time class="text-sm sm:text-base" datetime="2026-12-11T06:10:00.000Z"> 2026 年 12 月 11 日 </time> </div> <span aria-hidden="true" class="text-muted-foreground">|</span> <div class="text-muted-foreground flex items-center gap-x-1.5"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-5 min-w-5" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0" /><path d="M12 7v5l3 3" /></svg> <span class="text-sm sm:text-base"> 预计阅读 9 分钟 </span> </div> <span aria-hidden="true" class="text-muted-foreground max-sm:hidden hidden">
+|
+</span>  </div> <article id="article" class="mt-8 w-full app-prose max-w-app prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)"> <p>在<a href="/posts/go/mq-storage-reliability-and-idempotency/">上篇</a>里，我们用本地消息表、多副本参数、手动 ACK 和数据库唯一索引把消息的「不丢」与「幂等」立住了。但在真实线上跑久了就会发现，保住不丢不重只是前半场。</p>
+<p>大促上线后真正半夜报警的，往往是另一类消费侧事故：同一笔订单的 <code>PAID</code> 抢在 <code>CREATED</code> 前面落了库、15 分钟未支付自动关单把数据库扫慢了、一条缺括号的脏 JSON 卡死了后面十万笔正常订单、明明 Pod 没崩也没断网却在日志里狂刷 <code>RebalanceInProgress</code>、或者积压了八百万条消息却怎么加 Pod 都不涨吞吐。</p>
+<p>本文作为消息队列复盘的下篇，沿顺序消息、延迟关单、重试与死信队列、Rebalance 与 K8s 发版策略、千万级积压应急一路推演，最后用本机 <strong>Kafka 3.9 + Go 1.25.8（<code>franz-go</code>）</strong> 的 <code>-race</code> 常驻消费与 <code>SIGTERM</code> 优雅停机实测收口。完整代码都在 <a href="https://github.com/julesChu12/blog-code/tree/main/go/mq">MQ 实战示例目录</a>。</p>
+<h2 id="目录">目录</h2>
+<p></p><details><summary>展开文章目录</summary><p></p>
+<ul>
+<li><a href="#%E9%A1%BA%E5%BA%8F%E6%B6%88%E6%81%AF%E4%B8%BA%E4%BB%80%E4%B9%88%E8%BF%9B%E4%BA%86%E5%90%8C%E4%B8%80%E5%88%86%E5%8C%BA%E8%BF%98%E4%BC%9A%E4%B9%B1%E5%BA%8F">顺序消息：为什么进了同一分区还会乱序</a></li>
+<li><a href="#%E5%BB%B6%E8%BF%9F%E6%B6%88%E6%81%AF%E7%9A%84%E5%BA%95%E5%B1%82%E5%8E%9F%E7%90%86%E5%A4%8D%E7%94%A8-20-%E5%AD%97%E8%8A%82%E7%B4%A2%E5%BC%95%E4%B8%8E%E5%88%86%E5%B1%82%E6%97%B6%E9%97%B4%E8%BD%AE">延迟消息的底层原理：复用 20 字节索引与分层时间轮</a>
+<ul>
+<li><a href="#rocketmq-4x-%E7%9A%84-20-%E5%AD%97%E8%8A%82%E7%B4%A2%E5%BC%95%E5%81%B7%E5%A4%A9%E6%8D%A2%E6%97%A5">RocketMQ 4.x 的 20 字节索引偷天换日</a></li>
+<li><a href="#%E4%BB%BB%E6%84%8F%E6%97%B6%E9%97%B4%E5%BB%B6%E8%BF%9F%E5%88%86%E5%B1%82%E6%97%B6%E9%97%B4%E8%BD%AE%E4%B8%8E%E7%A3%81%E7%9B%98%E5%80%92%E6%8E%92%E9%93%BE%E8%A1%A8">任意时间延迟：分层时间轮与磁盘倒排链表</a></li>
+<li><a href="#%E5%8F%AA%E6%9C%89-kafka-%E6%97%B6%E6%80%8E%E4%B9%88%E5%AE%9E%E7%8E%B0-15-%E5%88%86%E9%92%9F%E5%BB%B6%E8%BF%9F%E5%85%B3%E5%8D%95">只有 Kafka 时怎么实现 15 分钟延迟关单</a></li>
+</ul>
+</li>
+<li><a href="#%E5%BC%82%E5%B8%B8%E5%88%86%E7%B1%BB%E9%80%80%E9%81%BF%E9%87%8D%E8%AF%95%E4%B8%8E%E6%AD%BB%E4%BF%A1%E9%98%9F%E5%88%97dlq">异常分类、退避重试与死信队列（DLQ）</a></li>
+<li><a href="#rebalance-%E6%8A%96%E5%8A%A8%E6%AD%BB%E4%BA%A1%E5%BE%AA%E7%8E%AF%E4%B8%8E-k8s-%E5%8F%91%E7%89%88%E5%8F%96%E8%88%8D">Rebalance 抖动、死亡循环与 K8s 发版取舍</a>
+<ul>
+<li><a href="#%E6%AF%94%E5%8F%91%E7%89%88%E6%9B%B4%E5%8D%B1%E9%99%A9%E7%9A%84-maxpollintervalms-%E6%AD%BB%E4%BA%A1%E5%BE%AA%E7%8E%AF">比发版更危险的 <code>max.poll.interval.ms</code> 死亡循环</a></li>
+<li><a href="#k8s-%E6%BB%9A%E5%8A%A8%E5%8F%91%E7%89%88%E6%AF%AB%E7%A7%92%E7%BA%A7%E5%8D%8F%E4%BD%9C%E5%88%87%E6%8D%A2-vs-%E9%9D%99%E6%80%81%E6%88%90%E5%91%98%E9%9B%B6%E8%BD%AE%E6%8D%A2">K8s 滚动发版：毫秒级协作切换 vs 静态成员零轮换</a></li>
+</ul>
+</li>
+<li><a href="#%E5%8D%83%E4%B8%87%E7%BA%A7%E7%A7%AF%E5%8E%8B-4-%E6%AD%A5%E5%BA%94%E6%80%A5%E4%B8%8E-go-%E5%B8%B8%E9%A9%BB%E4%BC%98%E9%9B%85%E5%81%9C%E6%9C%BA">千万级积压 4 步应急与 Go 常驻优雅停机</a>
+<ul>
+<li><a href="#go-%E5%B8%B8%E9%A9%BB%E6%B6%88%E8%B4%B9%E4%BC%98%E9%9B%85%E5%81%9C%E6%9C%BA%E4%BB%A5%E5%8F%8A%E4%B8%80%E4%B8%AA%E4%BA%B2%E6%B5%8B%E8%B8%A9%E5%87%BA%E7%9A%84-franz-go-%E6%9A%97%E5%9D%91">Go 常驻消费优雅停机，以及一个亲测踩出的 <code>franz-go</code> 暗坑</a></li>
+</ul>
+</li>
+</ul>
+<p></p></details><p></p>
+<h2 id="顺序消息为什么进了同一分区还会乱序">顺序消息：为什么进了同一分区还会乱序</h2>
+<p>假设订单 <code>order:6001</code> 依次产生了 <code>CREATED → PAID → SHIPPED</code> 三条事件。如果发送时不指定路由 Key，三条消息轮询落进 <code>P0 / P1 / P2</code>，三个消费者各自拉取，只要 <code>P0</code> 稍微抖动几十毫秒，<code>PAID</code> 就会抢在 <code>CREATED</code> 前面执行，查库发现订单还不存在。</p>
+<p>要保证整个 Topic 全局严格有序，只能把 Topic 设成 1 个分区配 1 个消费者，吞吐直接退化成单机单线程，电商场景根本扛不住。实际业务里，订单 <code>6001</code> 和订单 <code>6002</code> 之间本就不需要先后顺序，真正需要的是<strong>局部有序</strong>：发消息时把 <strong><code>order_id</code> 作为 Key</strong>，Kafka 按 <code>hash(Key) % 分区数</code>（RocketMQ 通过 <code>MessageQueueSelector</code>）把同一笔订单的所有事件送进<strong>同一个分区</strong>，不同订单依然分散在多分区里并行跑。</p>
+<p>但很多人做到「按 Key 路由进同一分区」就以为稳了，线上却还是偶发乱序，多半踩进了三个隐形坑：</p>
+<ol>
+<li><strong>生产端重试插队</strong>：客户端并行发多个在途请求（<code>max.in.flight.requests > 1</code>）且未开启幂等时，如果 <code>CREATED</code> 闪断准备重试而 <code>PAID</code> 先写进了分区，落盘前顺序就已经倒了。Kafka 开启 <code>enable.idempotence = true</code> 后，Broker 会按连接维度校验递增序列号，在 <code>max.in.flight &#x3C;= 5</code> 时依然保序（<code>franz-go</code> 默认开启）。</li>
+<li><strong>消费端手欠 <code>go handle(msg)</code></strong>：辛苦在分区里排整齐了，Go 消费者拉到一批后为了提速直接扔进无序协程池，<code>PAID</code> 立马超车。如果单机确实要并发提速又要死保单订单有序，标准写法是在进程内预建 <code>N</code> 个常驻 worker，每个 worker 独享一个带缓冲的 channel，收到消息后按 <strong><code>hash(order_id) % N</code></strong> 投进对应的 channel——同一笔订单永远掉进同一个 worker 串行执行，不同订单在 <code>N</code> 个 worker 间并行提速。</li>
+<li><strong>半路动态扩容分区</strong>：把 6 分区临时扩成 12 分区时，<code>hash(order_id) % 6</code> 会突变成分母 <code>12</code>。切换窗口内老消息还在旧分区未消费完、新消息已经进了新分区，同一订单会短暂乱序。因此强保序 Topic 应在建 Topic 时按未来峰值一次性把分区数建够。</li>
+</ol>
+<h2 id="延迟消息的底层原理复用-20-字节索引与分层时间轮">延迟消息的底层原理：复用 20 字节索引与分层时间轮</h2>
+<p>电商「下单 15 分钟未支付自动关单」是另一个高频场景。小体量时写定时任务每分钟扫 MySQL 没毛病，但大促订单表上亿行时高频扫表会吃光 DB 资源；换用 Redis ZSet 存到期时间戳虽然快，却又绕不开主从切换丢任务、大促内存打爆和缺乏 ACK 重试的硬伤。专业 MQ 阵营的底层实现更有意思。</p>
+<h3 id="rocketmq-4x-的-20-字节索引偷天换日">RocketMQ 4.x 的 20 字节索引偷天换日</h3>
+<p>RocketMQ 4.x 原生内置了 18 个固定延迟档位（<code>1s, 5s, ..., 10m, 20m, 30m, 1h, 2h</code>）。它并没有在业务 Topic 里给消息按时间排序，而是做了一次极其克制的字段复用。</p>
+<p>上篇看过，RocketMQ 的每条 <code>ConsumeQueue</code> 索引固定只有 20 字节：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>普通消息索引： [ 8 字节: CommitLog 物理偏移 ] + [ 4 字节: 消息长度 ] + [ 8 字节: Tag HashCode ]</span></span>
+<span class="line"><span>延迟消息索引： [ 8 字节: CommitLog 物理偏移 ] + [ 4 字节: 消息长度 ] + [ 8 字节: 到期时间戳 deliverTs ]</span></span></code></pre>
+<p>发一条 15 分钟延迟消息时，Broker 先把原本的目标 Topic 记进消息扩展属性，再把消息的 Topic 临时改成隐藏的 <strong><code>SCHEDULE_TOPIC_XXXX</code></strong>、写进对应档位的 Queue（同一个档位延迟时长一致，先来必然先到期，天然 FIFO 有序）。建索引时，原本存 Tag 哈希的 8 字节直接改存 <strong><code>deliverTimestamp</code></strong>。后台定时线程只需要瞄一眼队头那 20 字节，没到期就继续休眠，连 <code>CommitLog</code> 正文碰都不碰；一到期才捞出正文、把真实 Topic 还原回去重新投递。</p>
+<h3 id="任意时间延迟分层时间轮与磁盘倒排链表">任意时间延迟：分层时间轮与磁盘倒排链表</h3>
+<p>要支持任意秒级延迟（比如精确到 <code>15 分 08 秒</code>），18 个固定队列就覆盖不到了；而如果用最小堆存一千万个关单任务，每次插入和弹出都要 <code>O(log N)</code> 调堆且锁竞争激烈。工业界（RocketMQ 5.x、Kafka 内部超时调度 <code>SystemTimer</code>、Netty）普遍采用<strong>分层时间轮（Hierarchical Timing Wheel）</strong>。</p>
+<p>把它想象成一块由三个环形数组组成的机械手表：秒轮 <code>slots[60]</code>（每格 1 秒）、分轮 <code>slots[60]</code>（每格 1 分钟）、时轮 <code>slots[24]</code>（每格 1 小时），每个槽位挂一条任务链表：</p>
+<ul>
+<li><code>10:00:00</code> 进来一个延迟 <code>15 分 08 秒</code> 的关单任务，超出秒轮范围，直接 <code>O(1)</code> 挂进分轮 <code>slots[15]</code>；</li>
+<li>前面 14 分钟里秒轮空转，分轮第 15 格完全不碰；</li>
+<li>走到 <code>10:15:00</code>，分轮扫到 <code>slots[15]</code>，发现该任务还剩 8 秒，将其降级挂进秒轮 <code>slots[8]</code>；</li>
+<li>走到 <code>10:15:08</code>，秒轮指针命中 <code>slots[8]</code>，整条链表 <code>O(1)</code> 摘下触发关单。</li>
+</ul>
+<p>时间轮全在内存里怕断电怎么办？RocketMQ 5.x 用两个 <code>mmap</code> 文件把它搬上了硬盘：<strong><code>TimerWheel</code></strong>（固定大小的环形槽位文件，每秒槽位占 32 字节，只存链表头尾指针 <code>firstPos / lastPos</code>）加上 <strong><code>TimerLog</code></strong>（纯顺序追加日志，每条记录带一个 <code>prevPos</code> 指向同秒的上一条）。插入任意秒的任务，永远只往 <code>TimerLog</code> 末尾纯顺序追加，再更新 <code>TimerWheel</code> 对应槽位的 <code>lastPos</code>——兼得 <code>O(1)</code> 复杂度、磁盘纯顺序写和断电不丢。</p>
+<h3 id="只有-kafka-时怎么实现-15-分钟延迟关单">只有 Kafka 时怎么实现 15 分钟延迟关单</h3>
+<p>Kafka 内核没有原生延迟队列，但可以照搬分级思路：建专用延迟 Topic <code>delay.15m</code>，下单时发进去并在 Header 里写清 <code>deliver_at</code> 和 <code>target_topic="order.close"</code>。同一个分区内全部是 <code>+15m</code>，依然天然先来先到期。由专门的 Delay Relay 服务消费 <code>delay.15m</code>，到期就转发到 <code>order.close</code> 并手动 ACK。</p>
+<p>这里有一个极易踩中的工程细节：如果 Delay Relay 看到队头还差 3 分钟才到期，<strong>千万不要在消费循环里直接 <code>time.Sleep(3 * time.Minute)</code> 死等</strong>，否则很可能会超过 <code>max.poll.interval.ms</code> 被 Broker 当成假死踢出消费组。正确做法是调用客户端的 <strong><code>PauseFetchPartitions</code></strong> 暂停拉取该分区（同时保持 <code>Poll</code> 与心跳保活），到点再 <code>Resume</code> 恢复拉取。最后在核心关单链路外再挂一个低频兜底扫表，配合状态机条件更新 <code>UPDATE orders SET status='CLOSED' WHERE order_id=? AND status='CREATED'</code>，就算用户第 14 分 59 秒刚付完钱也绝不会误关。</p>
+<h2 id="异常分类退避重试与死信队列dlq">异常分类、退避重试与死信队列（DLQ）</h2>
+<p>手动 ACK 保住了不丢消息，却会立刻引出队头阻塞问题：上游如果发进来一条少了个括号的脏 JSON（俗称「毒丸消息」），落在了 <code>P0 Offset=0</code>，消费端一报错就不提交 Offset 原地死磕，后面十万笔正常订单就会彻底被这一条坏消息堵死。</p>
+<p>标准解法分成三步：</p>
+<ol>
+<li><strong>先做异常分类</strong>：把 MySQL 连接超时、死锁（<code>Error 1213</code>）、下游 <code>503</code> 归为<strong>瞬态可重试错误</strong>，走指数退避重试（短重试在内存做 <code>50ms → 200ms</code>，长重试发往独立 <code>Retry Topic</code>，防止无间隔死循环打崩数据库）；把 JSON 解析失败、关键字段非法归为<strong>永久毒丸错误</strong>，重试一万次也没用，直接跳过重试。</li>
+<li><strong>转存死信队列（DLQ）并放行队头</strong>：超过最大重试次数或命中永久错误时，把原消息连同排障 Header（原 <code>topic / partition / offset</code>、报错原因、<code>trace_id</code>）转发到 <code>*.dlq</code> Topic，然后<strong>手动提交主 Topic 的 Offset</strong> 放行后面的正常订单。RocketMQ 原生内置了 <code>%RETRY%group</code>（16 级阶梯延迟重投）与 <code>%DLQ%group</code>；Kafka 则由应用层组合这两条 Topic 完成。</li>
+<li><strong>DLQ 闭环</strong>：生产上不能把消息往 DLQ 一扔就不管了，通常有统一的死信监控服务常驻消费所有 <code>*.dlq</code> 落库并立即推告警，研发修完 Bug 后在控制台勾选重放回主 Topic（由上篇的消费幂等兜底补账）。</li>
+</ol>
+<p><em>(权衡提示：如果业务要求严格局部有序，比如 <code>CREATED</code> 失败时绝不允许 <code>PAID</code> 超车先消费，就不能把失败消息移去异步重试队列同时放行后面消息；RocketMQ 的 <code>MessageListenerOrderly</code> 遇到失败时默认暂停当前队列原地重试，宁可短暂停顿也不破坏顺序。)</em></p>
+<p>在 <a href="https://github.com/julesChu12/blog-code/blob/main/go/mq/order-dlq/main.go">mq/order-dlq/main.go</a> 里，我把按 <code>order_id</code> 局部保序、瞬态超时退避重试和毒丸直发 DLQ 放进同一个实验跑了一遍（故意把毒丸 <code>order:9999</code> 塞在了 <code>order:6002</code> 前面）：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>=== 2. 消费主 Topic（局部保序 + 异常分类：瞬态退避重试 / 毒丸直发 DLQ）===</span></span>
+<span class="line"><span>  [识别毒丸] P=0 Offset=0 key=order:9999 永久不可恢复错误，跳过重试直发 DLQ</span></span>
+<span class="line"><span>  [消费成功] P=0 Offset=1 | order=6002 step=CREATED</span></span>
+<span class="line"><span>  [消费成功] P=0 Offset=2 | order=6002 step=PAID</span></span>
+<span class="line"><span>  [消费成功] P=0 Offset=3 | order=6002 step=SHIPPED</span></span>
+<span class="line"><span>  [消费成功] P=2 Offset=0 | order=6001 step=CREATED</span></span>
+<span class="line"><span>  [消费成功] P=2 Offset=1 | order=6001 step=PAID</span></span>
+<span class="line"><span>  [瞬态重试] P=2 Offset=2 key=order:6003 第 1 次失败(transient downstream timeout: db busy for order 6003)，退避 50ms 后重试...</span></span>
+<span class="line"><span>  [瞬态重试] P=2 Offset=2 key=order:6003 第 2 次失败(transient downstream timeout: db busy for order 6003)，退避 100ms 后重试...</span></span>
+<span class="line"><span>  [消费成功] P=2 Offset=2 | order=6003 step=CREATED</span></span>
+<span class="line"><span>  [消费成功] P=2 Offset=3 | order=6001 step=SHIPPED</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 3. 检查死信队列（DLQ）留存记录，供告警与人工排障重放 ===</span></span>
+<span class="line"><span>  [DLQ 收到] key=order:9999 orig=demo.order.lifecycle.1796909140[P=0,Offset=0] reason=permanent malformed payload: ...</span></span></code></pre>
+<p><code>P=0</code> 的毒丸被秒级识别并带完整上下文转存 DLQ，后面的 <code>order:6002</code> 顺畅按 <code>CREATED → PAID → SHIPPED</code> 走完，完全没有被堵住。</p>
+<h2 id="rebalance-抖动死亡循环与-k8s-发版取舍">Rebalance 抖动、死亡循环与 K8s 发版取舍</h2>
+<p>只要同组消费者数量变化（发版重建、扩缩容、Pod 挂掉）或分区数变化，协调员就要重新分配分区，即 <strong>Rebalance</strong>。早期的 Eager 协议会让全组所有实例先交出全部手头分区、全组停消费后再重新洗牌，K8s 滚动发布 20 个 Pod 时会连续震荡 20 轮。</p>
+<h3 id="比发版更危险的-maxpollintervalms-死亡循环">比发版更危险的 <code>max.poll.interval.ms</code> 死亡循环</h3>
+<p>Kafka 消费端有两个容易混淆的超时参数：</p>
+<ul>
+<li><strong><code>session.timeout.ms</code></strong>（默认 <code>45s</code>，配 <code>heartbeat.interval.ms=3s</code>）：由后台心跳线程保活，<strong>管进程死没死</strong>；</li>
+<li><strong><code>max.poll.interval.ms</code></strong>（默认 <code>5 分钟</code>）：统计业务主循环<strong>两次调用 <code>Poll()</code> 的最大间隔</strong>，<strong>管业务处理卡没卡死</strong>。</li>
+</ul>
+<p>如果一次 <code>Poll</code> 拉了 500 条消息，碰巧下游 MySQL 出现慢查询把单条耗时拖到 1 秒，处理完这一批要 500 秒。跑到第 300 秒时，后台心跳明明正常，但主循环还没调下一次 <code>Poll()</code>，撞穿了 <code>max.poll.interval.ms</code>——Broker 会判定业务线程假死、强行把它踢出组并把分区移交给 <code>Pod B</code>；原 Pod 辛苦算完准备 Commit 时收到 <code>RebalanceInProgress / IllegalGeneration</code> 提交失败；<code>Pod B</code> 从老 Offset 拉出<strong>同一批 500 条</strong>，5 分钟后又被踢给 <code>Pod C</code>。整个集群陷入「拉 500 条 → 干 5 分钟 → 被踢 → 下一台重干」的死循环，CPU 100%、重复消费爆炸，积压一条不降。</p>
+<p>破局的方法很直接：一方面立刻修掉下游慢查询并给 DB/RPC 加严格 <code>context</code> 超时，另一方面<strong>调小单次拉取条数</strong>（例如从 500 降到 50），把单批耗时死死压在阈值以内。</p>
+<h3 id="k8s-滚动发版毫秒级协作切换-vs-静态成员零轮换">K8s 滚动发版：毫秒级协作切换 vs 静态成员零轮换</h3>
+<p>在 K8s 里，一个 3 分区、4 消费者（3 活 1 热备）的服务滚动发版时，如果用普通 <code>Deployment</code>，每次重建 Pod 都会换新成员 ID，确实会触发逐个接力轮换。现代生产环境一般按<strong>消费者是否有重本地状态</strong>分两条路走：</p>
+<ul>
+<li><strong>90% 的无状态 Go 业务消费者（积分、发券、落库）</strong>：首选 <strong><code>Deployment</code> + <code>CooperativeStickyBalancer</code>（增量协作粘性分配，<code>franz-go</code> 默认开启）+ 优雅停机主动 <code>LeaveGroup</code></strong>。增量协作只迁移被停掉那 1 个 Pod 手里的分区，其余 Pod 全程不停消费；<code>cl.Close()</code> 主动退组后，空闲热备或新 Pod 几百毫秒内就能接盘，不用干等 45 秒心跳超时，既不积压又低延迟。</li>
+<li><strong>重本地状态的流计算消费者</strong>（例如本地盘挂着几十 GB RocksDB 聚合状态的节点）：改用 <strong><code>StatefulSet</code> + 静态成员 <code>group.instance.id = &#x3C;PodName></code></strong>（认的是固定 ID 而不是固定 IP），停机时不发 <code>LeaveGroup</code>。只要 Pod 在 <code>session.timeout.ms</code> 窗口内重建连回来，Broker 直接把原分区原样交还，全程 0 次跨节点 Rebalance。</li>
+</ul>
+<p>静态成员的 <code>session.timeout.ms</code> 不是拍脑袋定的，而是被两个边界夹出来的：下限要覆盖「旧 Pod 优雅退出 + K8s 拉镜像重建 + Go 服务就绪」的 P99 耗时乘以 1.5<del>2 倍余量（Go 镜像小，通常 35</del>60s 足够）；上限不能超过业务能容忍的<strong>真宕机单分区失联时间（RTO）</strong>，因为 Broker 分不清你是计划内发版还是宿主机断电。而且重启窗口内该分区必然产生短时积压，如果系统本就跑在满载边缘、或者业务连十秒延迟都忍不了，就应该果断选第一种无状态协作切换方案。</p>
+<p><em>(顺带对比：RocketMQ 5.x 新引入的 Pop 消费模式把队列分配改成了服务端动态派发，从根上绕开了传统 Rebalance 和分区数绑定限制。)</em></p>
+<h2 id="千万级积压-4-步应急与-go-常驻优雅停机">千万级积压 4 步应急与 Go 常驻优雅停机</h2>
+<p>如果一个 <strong>6 分区</strong>的 <code>order.paid</code> 因为故障停消费两小时、积压了 800 万条，修完 Bug 后 6 台 Pod 满载每秒消化 6000 条，新流量还在以 5000 条/秒涌入，常规靠加 Pod 到 60 台完全没用（54 台会闲置）。遇到这种千万级积压，按四步顺序救火：</p>
+<ol>
+<li><strong>先找真根因止血</strong>：排查是下游 MySQL 锁表慢查、毒丸卡队头还是 <code>max.poll.interval.ms</code> 死亡循环。根因不修，盲目扩容只会把数据库一起带走。</li>
+<li><strong>榨干现有分区吞吐</strong>：Pod 数不满分区数先补齐；非强保序业务临时改为批量拉取 + 本地并发 + MySQL 批量写入，同时盯紧 DB 连接数和 CPU。</li>
+<li><strong>临时大分区 Topic 泄洪搬运（打破 6 分区天花板）</strong>：先确认下游 DB 能承受的最大写入带宽；随后新建一个 <strong>60 分区</strong>的临时 Topic，把原 6 台消费服务临时改成不写 DB 的轻量纯转发程序（单机几万 TPS 几分钟就能搬空老队列），同时拉起 60 台临时消费 Pod 并行消化临时 Topic；积压打平后切回原链路并回收临时资源。</li>
+<li><strong>非核心业务果断止损</strong>：若是两小时前的实时轨迹、过期促销推送或非核心日志，经业务确认后直接将 Offset 重置到 <code>Latest</code> 跳过积压，优先恢复实时流量。</li>
+</ol>
+<h3 id="go-常驻消费优雅停机以及一个亲测踩出的-franz-go-暗坑">Go 常驻消费优雅停机，以及一个亲测踩出的 <code>franz-go</code> 暗坑</h3>
+<p>前面几段示例为了本地一键跑完自动退出，都用了固定条数循环；生产里的 Go 消费者是监听 <code>SIGINT / SIGTERM</code> 的 7×24 常驻循环。编写 <a href="https://github.com/julesChu12/blog-code/blob/main/go/mq/graceful-consumer/main.go">mq/graceful-consumer/main.go</a> 时，我顺手把四个生产要点全放了进去：<code>signal.NotifyContext</code> 接管发版信号、<code>PollRecords(ctx, 3)</code> 限制单批规模、<code>BlockRebalanceOnPoll()</code> 防止处理中途被抢分区，以及用<strong>独立的超时 <code>context</code></strong>（绝不用已取消的 <code>runCtx</code>）提交最后一笔 Offset 再 <code>defer cl.Close()</code> 主动 <code>LeaveGroup</code>。</p>
+<p>更有收获的是第一遍实测时现场抓出一个真实的 <code>franz-go</code> 暗坑：最初我开了 <code>kgo.DisableAutoCommit()</code>，中途收到 <code>SIGTERM</code> 只落库了本批 3 条里的第 1 条，随后调用 <code>CommitUncommittedOffsets()</code> 准备刷盘，结果 <code>Pod-v2</code> 接盘时竟然丢掉了第 2、3 条（总共只消费了 <code>10/12</code> 条）。查下来是因为 <code>franz-go</code> 在 <code>Poll</code> 返回时默认就把整批都标为待提交，调用 <code>CommitUncommittedOffsets</code> 会把本批尚未处理的记录一并提交。改成把<strong>真正落库成功的记录</strong>收集到 <code>done</code> 切片里、显式调用 <code>cl.CommitRecords(commitCtx, done...)</code> 后，问题立刻消失：</p>
+<pre class="astro-code astro-code-themes min-light night-owl has-highlighted mt-8" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="go"><code><span class="line"><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">		// 逐条处理并只收集「真正落库成功」的记录；中途收到 SIGTERM 立刻停下</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		var</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> done</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> []</span><span style="--shiki-light:#D32F2F;--shiki-dark:#7FDBCA">*</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">kgo</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">Record</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		interrupted</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> false</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		fetches</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">EachRecord</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">func</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">r</span><span style="--shiki-light:#D32F2F;--shiki-dark:#7FDBCA"> *</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">kgo</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">Record</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">			if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> interrupted</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">				return</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">			}</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">			time</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">Sleep</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C">80</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> *</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> time</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">Millisecond</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) </span><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">// 模拟写 MySQL 落库</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">			done</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> =</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> append</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">done</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">r</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">			if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> runCtx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">Err</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">() </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">!=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">				interrupted</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> =</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> true</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">			}</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">		})</span></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">		// 只显式提交真正落库成功的 done，且必须用独立的超时 context！</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		if</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> len</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">done</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">></span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C"> 0</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line highlighted"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">			commitCtx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">cancel</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> context</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">WithTimeout</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">context</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">Background</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(), </span><span style="--shiki-light:#1976D2;--shiki-dark:#F78C6C">5</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">*</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">time</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">Second</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) </span></span>
+<span class="line highlighted"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">			_</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> =</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> cl</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">CommitRecords</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">commitCtx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">done</span><span style="--shiki-light:#D32F2F;--shiki-dark:#7FDBCA">...</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)                                      </span></span>
+<span class="line"><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">			cancel</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">()</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">		}</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		cl</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">AllowRebalance</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">()</span></span></code><span class="absolute py-1 text-foreground text-xs font-medium leading-4 pl-4 pr-2 before:inline-block before:size-1 before:bg-green-500 before:rounded-full before:absolute before:top-[45%] before:left-2 left-2 top-(--file-name-offset) border rounded-md bg-background">graceful-consumer/main.go</span></pre>
+<p>改完后在本地开启 <code>-race</code> 重跑，模拟 <code>Pod-v1</code> 处理到第 7 条（<code>P=1 Offset=0</code>）时收到真实的 <code>SIGTERM</code> 信号，随后启动 <code>Pod-v2</code> 接盘：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>=== 2. 启动常驻消费 Pod-v1（消费途中模拟 K8s 发版发 SIGTERM）===</span></span>
+<span class="line"><span>  [Pod-v1] 落库完成 #6 | P=0 Offset=5 key=order:8012</span></span>
+<span class="line"><span>  >>> [K8s 模拟发版] 向 Pod-v1 发送 SIGTERM 信号 &#x3C;&#x3C;&#x3C;</span></span>
+<span class="line"><span>  [Pod-v1] 落库完成 #7 | P=1 Offset=0 key=order:8001</span></span>
+<span class="line"><span>  [Pod-v1] 优雅退出完成（即将调用 Close 主动 LeaveGroup）</span></span>
+<span class="line"><span>  [Pod-v1] 触发 Rebalance/退组，交出分区 map[demo.graceful.orders.1796959702:[0 1 2]]</span></span>
+<span class="line"><span>  Pod-v1 已安全消费并提交 7/12 条</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 3. 启动新版本 Pod-v2 接盘剩余订单（验证精准续接：0 丢失、0 重复）===</span></span>
+<span class="line"><span>  [Pod-v2] 落库完成 #8 | P=1 Offset=1 key=order:8005</span></span>
+<span class="line"><span>  [Pod-v2] 落库完成 #9 | P=1 Offset=2 key=order:8006</span></span>
+<span class="line"><span>  ...</span></span>
+<span class="line"><span>  [Pod-v2] 落库完成 #12 | P=2 Offset=0 key=order:8011</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 总结：Pod-v1(7 条) + Pod-v2(5 条) = 合计 12/12 条（精准无缝接力）===</span></span></code></pre>
+<p><code>Pod-v1</code> 在 <code>P=1 Offset=0</code> 落库提交并主动退组后，<code>Pod-v2</code> 精准从 <code>P=1 Offset=1</code> 续接，合计 <code>12/12</code> 零丢失、零重复。把上下两篇串起来回看，消息队列里所有看似零散的配置项和故障现象，其实都是围绕<strong>磁盘日志布局、副本与确认边界、消费进度提交时机、以及并发与状态取舍</strong>展开的——每一条机制背后，都对应着一个必须亲手跑过、撞过才会真正记住的线上故障。</p> </article> <hr class="my-8 border-dashed">  <div id="btt-btn-container" class="fixed inset-e-4 bottom-8 z-50 md:sticky md:inset-e-auto md:float-end md:me-1 translate-y-14 opacity-0 transition duration-500"> <button data-button="back-to-top" class="group bg-background relative px-2 py-1 size-14 rounded-full shadow-xl md:h-8 md:w-fit md:rounded-md md:shadow-none md:focus-visible:rounded-none md:bg-background/35 md:bg-clip-padding md:backdrop-blur-lg"> <span id="progress-indicator" class="absolute inset-0 -z-10 block size-14 scale-110 rounded-full bg-transparent md:hidden md:h-8 md:rounded-md"></span> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block rotate-90 md:hidden" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <span class="group-hover:text-accent sr-only text-sm md:not-sr-only"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 5v14M16 9l-4-4M8 9l4-4" /></svg> 回到顶部 </span> </button> </div> <script data-astro-rerun>
+  function backToTop() {
+    const rootElement = document.documentElement;
+    const btnContainer = document.querySelector("#btt-btn-container");
+    const backToTopBtn = document.querySelector("[data-button='back-to-top']");
+    const progressIndicator = document.querySelector("#progress-indicator");
+
+    if (!rootElement || !btnContainer || !backToTopBtn || !progressIndicator)
+      return;
+
+    backToTopBtn.addEventListener("click", () => {
+      document.body.scrollTop = 0;
+      document.documentElement.scrollTop = 0;
+    });
+
+    let lastVisible = null;
+    function handleScroll() {
+      const scrollTotal = rootElement.scrollHeight - rootElement.clientHeight;
+      const scrollTop = rootElement.scrollTop;
+      const scrollPercent = Math.floor((scrollTop / scrollTotal) * 100);
+
+      progressIndicator.style.setProperty(
+        "background-image",
+        `conic-gradient(var(--accent), var(--accent) ${scrollPercent}%, transparent ${scrollPercent}%)`
+      );
+
+      const isVisible = scrollTop / scrollTotal > 0.3;
+
+      if (isVisible !== lastVisible) {
+        btnContainer.classList.toggle("opacity-100", isVisible);
+        btnContainer.classList.toggle("translate-y-0", isVisible);
+        btnContainer.classList.toggle("opacity-0", !isVisible);
+        btnContainer.classList.toggle("translate-y-14", !isVisible);
+        lastVisible = isVisible;
+      }
+    }
+
+    let ticking = false;
+    document.addEventListener("scroll", () => {
+      if (!ticking) {
+        window.requestAnimationFrame(() => {
+          handleScroll();
+          ticking = false;
+        });
+        ticking = true;
+      }
+    });
+  }
+  backToTop();
+</script> <ul class="mt-4 mb-8 flex flex-wrap gap-4 sm:my-8"> <li> <a href="/tags/mq/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-1"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> MQ </a> </li><li> <a href="/tags/kafka/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Kafka </a> </li><li> <a href="/tags/rocketmq/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-3"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> RocketMQ </a> </li><li> <a href="/tags/时间轮/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-4"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 时间轮 </a> </li><li> <a href="/tags/rebalance/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-5"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Rebalance </a> </li><li> <a href="/tags/死信队列/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-6"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 死信队列 </a> </li><li> <a href="/tags/k8s/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-7"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> K8s </a> </li><li> <a href="/tags/go/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-8"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Go </a> </li><li> <a href="/tags/复习/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-9"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 复习 </a> </li> </ul>  <hr class="my-8 border-dashed"> <div data-pagefind-ignore class="my-8 grid grid-cols-1 gap-6 sm:grid-cols-2">  <a href="/posts/go/mq-storage-reliability-and-idempotency/" class="flex w-full justify-end gap-1 text-end hover:opacity-75 sm:col-start-2"> <div> <span>下一篇</span> <div class="text-accent/85 text-sm">从磁盘日志到幂等落库：重新理解消息队列可靠性与选型</div> </div> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M13 18l6-6M13 6l6 6" /></svg> </a> </div> </main> <footer class="app-layout mt-auto"> <div class="border-border flex flex-col items-center justify-between border-t py-6 sm:flex-row-reverse sm:py-4"> <div class="flex flex-wrap items-center gap-1"> <a href="https://github.com/julesChu12/blog-code" title="示例代码仓库" class="group inline-flex items-center gap-1 hover:text-accent p-2 hover:rotate-6 sm:p-1">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 scale-125 fill-transparent stroke-current stroke-2 opacity-90 group-hover:fill-transparent sm:scale-110" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" /></svg> <span class="sr-only">示例代码仓库</span>  </a> </div> <div class="my-2 flex flex-col items-center whitespace-nowrap sm:flex-row"> <span> &#169; 2026</span> <span class="hidden sm:inline">&nbsp;|&nbsp;</span> <span>保留所有权利。</span> </div> </div> </footer>   <script type="module">const c="theme",n="light",o="dark";function s(){const e=localStorage.getItem(c);return e||(window.matchMedia("(prefers-color-scheme: dark)").matches?o:n)}let t=window.__theme?.value??s();function a(){localStorage.setItem(c,t),m()}function m(){const e=document.firstElementChild;e?.setAttribute("data-theme",t),e?.classList.toggle("dark",t===o),document.querySelector("#theme-btn")?.setAttribute("aria-label",t===o?"切换至浅色":"切换至深色");const r=window.getComputedStyle(document.body).backgroundColor;document.querySelector("meta[name='theme-color']")?.setAttribute("content",r)}function d(){m(),document.querySelector("#theme-btn")?.addEventListener("click",()=>{t=t===n?o:n,a()})}d();document.addEventListener("astro:after-swap",d);document.addEventListener("astro:before-swap",e=>{const r=document.querySelector("meta[name='theme-color']")?.getAttribute("content");r&&e.newDocument.querySelector("meta[name='theme-color']")?.setAttribute("content",r)});window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",({matches:e})=>{t=e?o:n,a()});</script> </body> </html> <script data-astro-rerun>
+  function addHeadingLinks() {
+    const headings = Array.from(
+      document.querySelectorAll("h2, h3, h4, h5, h6")
+    );
+    for (const heading of headings) {
+      heading.classList.add("group");
+      const link = document.createElement("a");
+      link.className =
+        "heading-link ms-2 no-underline opacity-75 md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100";
+      link.href = "#" + heading.id;
+
+      const span = document.createElement("span");
+      span.ariaHidden = "true";
+      span.innerText = "#";
+      link.appendChild(span);
+      heading.appendChild(link);
+    }
+  }
+  addHeadingLinks();
+
+  function attachCopyButtons() {
+    const copyButtonLabel = "复制";
+    const codeBlocks = Array.from(document.querySelectorAll("pre"));
+
+    for (const codeBlock of codeBlocks) {
+      const wrapper = document.createElement("div");
+      wrapper.style.position = "relative";
+
+      const computedStyle = getComputedStyle(codeBlock);
+      const hasFileNameOffset =
+        computedStyle.getPropertyValue("--file-name-offset").trim() !== "";
+
+      const topClass = hasFileNameOffset
+        ? "top-(--file-name-offset)"
+        : "-top-3";
+
+      const copyButton = document.createElement("button");
+      copyButton.className = `copy-code absolute end-3 ${topClass} rounded bg-muted border border-muted px-2 py-1 text-xs leading-4 text-foreground font-medium`;
+      copyButton.innerHTML = copyButtonLabel;
+      codeBlock.setAttribute("tabindex", "0");
+      codeBlock.appendChild(copyButton);
+
+      codeBlock?.parentNode?.insertBefore(wrapper, codeBlock);
+      wrapper.appendChild(codeBlock);
+
+      copyButton.addEventListener("click", async () => {
+        await copyCode(codeBlock, copyButton);
+      });
+    }
+
+    async function copyCode(block, button) {
+      const code = block.querySelector("code");
+      const text = code?.innerText;
+
+      try {
+        await navigator.clipboard.writeText(text ?? "");
+        button.innerText = "已复制";
+      } catch {
+        button.innerText = "请手动复制";
+      }
+
+      setTimeout(() => {
+        button.innerText = copyButtonLabel;
+      }, 700);
+    }
+  }
+  attachCopyButtons();
+
+  /** Accessible image lightbox for article images. */
+  function initLightbox() {
+    const article = document.getElementById("article");
+    if (!article) return;
+
+    const prefersReducedMotion = () =>
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    let overlay = null;
+    let lastFocused = null;
+
+    // Defer attribute mutations so they don't push the LCP timestamp.
+    // Event listeners below use delegation and don't need the attributes to exist yet.
+    requestAnimationFrame(() => {
+      const images = Array.from(article.querySelectorAll("img"));
+      for (const image of images) {
+        if (image.closest("a")) continue;
+        image.setAttribute("role", "button");
+        image.setAttribute("tabindex", "0");
+        image.setAttribute("aria-haspopup", "dialog");
+        image.setAttribute(
+          "aria-label",
+          image.alt ? `放大图片：${image.alt}` : "放大图片"
+        );
+      }
+    });
+
+    function open(src, alt, trigger) {
+      if (overlay) return;
+      lastFocused = trigger ?? document.activeElement;
+
+      overlay = document.createElement("div");
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-label", alt ? `图片预览：${alt}` : "图片预览");
+      overlay.className =
+        "fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70 backdrop-blur-sm opacity-0 transition-opacity duration-200 motion-reduce:transition-none";
+
+      const closeButton = document.createElement("button");
+      closeButton.type = "button";
+      closeButton.setAttribute("aria-label", "关闭图片预览");
+      closeButton.className =
+        "absolute end-4 top-4 rounded p-2 text-3xl leading-none text-white";
+      closeButton.innerHTML = "&#10005;";
+      closeButton.addEventListener("click", close);
+
+      const image = document.createElement("img");
+      image.src = src;
+      image.alt = "";
+      image.className =
+        "max-h-[90dvh] max-w-[90dvw] cursor-default object-contain";
+
+      overlay.append(closeButton, image);
+      overlay.addEventListener("click", e => {
+        if (e.target === overlay && currentScale <= 1) close();
+      });
+
+      let currentScale = 1;
+      let translateX = 0;
+      let translateY = 0;
+      let initialDist = 0;
+      let initialScale = 1;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panStartTranslateX = 0;
+      let panStartTranslateY = 0;
+      let lastTapTime = 0;
+
+      function applyTransform() {
+        image.style.transform = `scale(${currentScale}) translate(${translateX}px, ${translateY}px)`;
+      }
+
+      function resetTransform() {
+        currentScale = 1;
+        translateX = 0;
+        translateY = 0;
+        image.style.transform = "";
+      }
+
+      overlay.addEventListener(
+        "touchstart",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            initialDist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            initialScale = currentScale;
+          } else if (t.length === 1) {
+            const now = Date.now();
+            if (now - lastTapTime < 300) {
+              e.preventDefault();
+              if (currentScale > 1) {
+                resetTransform();
+              } else {
+                currentScale = 2;
+                translateX = 0;
+                translateY = 0;
+                applyTransform();
+              }
+              lastTapTime = 0;
+              panStartX = t[0].clientX;
+              panStartY = t[0].clientY;
+              panStartTranslateX = translateX;
+              panStartTranslateY = translateY;
+            } else {
+              lastTapTime = now;
+              if (currentScale > 1) {
+                panStartX = t[0].clientX;
+                panStartY = t[0].clientY;
+                panStartTranslateX = translateX;
+                panStartTranslateY = translateY;
+              }
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener(
+        "touchmove",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            e.preventDefault();
+            const dist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            currentScale = Math.min(
+              4,
+              Math.max(1, initialScale * (dist / initialDist))
+            );
+            applyTransform();
+          } else if (t.length === 1) {
+            if (currentScale > 1) {
+              e.preventDefault();
+              translateX =
+                panStartTranslateX + (t[0].clientX - panStartX) / currentScale;
+              translateY =
+                panStartTranslateY + (t[0].clientY - panStartY) / currentScale;
+              const maxX = Math.max(
+                0,
+                (image.clientWidth - overlay.clientWidth / currentScale) / 2
+              );
+              const maxY = Math.max(
+                0,
+                (image.clientHeight - overlay.clientHeight / currentScale) / 2
+              );
+              translateX = Math.min(maxX, Math.max(-maxX, translateX));
+              translateY = Math.min(maxY, Math.max(-maxY, translateY));
+              applyTransform();
+            } else {
+              e.preventDefault();
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener("touchend", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      overlay.addEventListener("touchcancel", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      document.body.appendChild(overlay);
+      document.body.style.overflow = "hidden";
+      document.addEventListener("keydown", onKeyDown);
+      window.__closeLightbox = close;
+
+      requestAnimationFrame(() => overlay?.classList.add("opacity-100"));
+      closeButton.focus();
+    }
+
+    function close() {
+      if (!overlay) return;
+      const el = overlay;
+      overlay = null;
+      window.__closeLightbox = null;
+
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = "";
+      lastFocused?.focus();
+      lastFocused = null;
+
+      if (prefersReducedMotion()) {
+        el.remove();
+        return;
+      }
+      const remove = () => el.remove();
+      el.addEventListener("transitionend", remove, { once: true });
+      setTimeout(remove, 250); // fallback in case transitionend never fires
+      el.classList.remove("opacity-100");
+    }
+
+    function onKeyDown(e) {
+      if (e.key === "Escape") {
+        close();
+      } else if (e.key === "Tab") {
+        trapFocus(e);
+      }
+    }
+
+    // Keep keyboard focus inside the open dialog.
+    function trapFocus(e) {
+      if (!overlay) return;
+      const focusables = overlay.querySelectorAll(
+        'a[href], button, [tabindex]:not([tabindex="-1"])'
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+
+    function triggerFromEvent(e) {
+      const image = e.target.closest("img");
+      if (!image || !article.contains(image) || image.closest("a")) return null;
+      return image;
+    }
+
+    function activate(image) {
+      open(image.currentSrc || image.src, image.alt, image);
+    }
+
+    article.addEventListener("click", e => {
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+
+    article.addEventListener("keydown", e => {
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+  }
+  initLightbox();
+
+  if (!window.__lightboxSwapBound) {
+    window.__lightboxSwapBound = true;
+    document.addEventListener("astro:before-swap", () =>
+      window.__closeLightbox?.()
+    );
+  }
+
+  document.addEventListener("astro:after-swap", () =>
+    window.scrollTo({ left: 0, top: 0, behavior: "instant" })
+  );
+</script>

@@ -1,0 +1,960 @@
+<!DOCTYPE html><html dir="ltr" lang="zh-CN" class="overflow-y-scroll scroll-smooth"> <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="canonical" href="https://blog.yunmengspace.com/posts/go/mq-storage-reliability-and-idempotency/"><meta name="generator" content="Astro v6.4.2"><!-- Primary meta --><title>从磁盘日志到幂等落库：重新理解消息队列可靠性与选型 | 开发与阅读</title><meta name="title" content="从磁盘日志到幂等落库：重新理解消息队列可靠性与选型 | 开发与阅读"><meta name="description" content="从电商支付成功事件出发，通过本地 Kafka 3.9 磁盘段文件拆解与 Go 1.25 (-race) + MySQL 8.4 实战，讲清分区与消费组模型、顺序写与零拷贝、Kafka 与 RocketMQ 选型边界、三段防丢 ACK、Outbox 本地消息表与消费幂等。"><meta name="author" content="博主"><link rel="sitemap" href="/sitemap-index.xml"><!-- Open Graph --><meta property="og:type" content="website"><meta property="og:site_name" content="开发与阅读"><meta property="og:title" content="从磁盘日志到幂等落库：重新理解消息队列可靠性与选型 | 开发与阅读"><meta property="og:description" content="从电商支付成功事件出发，通过本地 Kafka 3.9 磁盘段文件拆解与 Go 1.25 (-race) + MySQL 8.4 实战，讲清分区与消费组模型、顺序写与零拷贝、Kafka 与 RocketMQ 选型边界、三段防丢 ACK、Outbox 本地消息表与消费幂等。"><meta property="og:url" content="https://blog.yunmengspace.com/posts/go/mq-storage-reliability-and-idempotency/"><meta property="og:image" content="https://blog.yunmengspace.com/og.png"><!-- Twitter / X --><meta property="twitter:card" content="summary_large_image"><meta property="twitter:url" content="https://blog.yunmengspace.com/posts/go/mq-storage-reliability-and-idempotency/"><meta property="twitter:title" content="从磁盘日志到幂等落库：重新理解消息队列可靠性与选型 | 开发与阅读"><meta property="twitter:description" content="从电商支付成功事件出发，通过本地 Kafka 3.9 磁盘段文件拆解与 Go 1.25 (-race) + MySQL 8.4 实战，讲清分区与消费组模型、顺序写与零拷贝、Kafka 与 RocketMQ 选型边界、三段防丢 ACK、Outbox 本地消息表与消费幂等。"><meta property="twitter:image" content="https://blog.yunmengspace.com/og.png"><!-- RSS autodiscovery --><link rel="alternate" type="application/rss+xml" title="开发与阅读" href="https://blog.yunmengspace.com/rss.xml"><!-- Filled at runtime by theme.ts to match the current background colour --><meta name="theme-color" content=""><!-- Extra head content injected by child layouts (e.g. JSON-LD, article meta) -->  <meta property="og:type" content="article"> <meta property="article:published_time" content="2026-12-11T06:00:00.000Z"><script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"从磁盘日志到幂等落库：重新理解消息队列可靠性与选型 | 开发与阅读","datePublished":"2026-12-11T06:00:00.000Z","author":[{"@type":"Person","name":"博主"}]}</script> <!--
+      Inline FOUC-prevention script: sets data-theme on <html> before
+      the browser paints. Runs synchronously, no defer/async.
+    --><script>
+      (function () {
+        const stored = localStorage.getItem("theme");
+        const prefersDark = window.matchMedia(
+          "(prefers-color-scheme: dark)"
+        ).matches;
+        const theme = stored ?? (prefersDark ? "dark" : "light");
+        const root = document.firstElementChild;
+        root?.setAttribute("data-theme", theme);
+        root?.classList.toggle("dark", theme === "dark");
+        // Expose value so theme.ts can skip re-detection.
+        window.__theme = { value: theme };
+      })();
+    </script><meta name="astro-view-transitions-enabled" content="true"><meta name="astro-view-transitions-fallback" content="animate"><script type="module" src="/_astro/ClientRouter.astro_astro_type_script_index_0_lang.CAqDO0tx.js"></script><link rel="stylesheet" href="/_astro/Footer.DBi13Lza.css">
+<style>@keyframes astroFadeInOut{0%{opacity:1}to{opacity:0}}@keyframes astroFadeIn{0%{opacity:0;mix-blend-mode:plus-lighter}to{opacity:1;mix-blend-mode:plus-lighter}}@keyframes astroFadeOut{0%{opacity:1;mix-blend-mode:plus-lighter}to{opacity:0;mix-blend-mode:plus-lighter}}@keyframes astroSlideFromRight{0%{transform:translate(100%)}}@keyframes astroSlideFromLeft{0%{transform:translate(-100%)}}@keyframes astroSlideToRight{to{transform:translate(100%)}}@keyframes astroSlideToLeft{to{transform:translate(-100%)}}@media(prefers-reduced-motion){::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}[data-astro-transition-scope]{animation:none!important}}
+</style><style>[data-astro-transition-scope="astro-36ssibgs-1"] { view-transition-name: mq; }@layer astro { ::view-transition-old(mq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(mq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(mq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(mq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-1"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-1"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-2"] { view-transition-name: kafka; }@layer astro { ::view-transition-old(kafka) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(kafka) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(kafka) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(kafka) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-2"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-2"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-3"] { view-transition-name: rocketmq; }@layer astro { ::view-transition-old(rocketmq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(rocketmq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(rocketmq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(rocketmq) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-3"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-3"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-4"] { view-transition-name: mysql; }@layer astro { ::view-transition-old(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(mysql) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-4"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-4"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-5"] { view-transition-name: \5206\5E03\5F0F\4E8B\52A1; }@layer astro { ::view-transition-old(\5206\5E03\5F0F\4E8B\52A1) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\5206\5E03\5F0F\4E8B\52A1) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\5206\5E03\5F0F\4E8B\52A1) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\5206\5E03\5F0F\4E8B\52A1) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-5"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-5"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-6"] { view-transition-name: \5E42\7B49; }@layer astro { ::view-transition-old(\5E42\7B49) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\5E42\7B49) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\5E42\7B49) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\5E42\7B49) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-6"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-6"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-7"] { view-transition-name: go; }@layer astro { ::view-transition-old(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(go) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-7"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-7"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style><style>[data-astro-transition-scope="astro-36ssibgs-8"] { view-transition-name: \590D\4E60; }@layer astro { ::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back]::view-transition-old(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back]::view-transition-new(\590D\4E60) { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; } }[data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-8"],
+			[data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-8"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-8"],
+			[data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-8"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }[data-astro-transition=back][data-astro-transition-fallback="old"] [data-astro-transition-scope="astro-36ssibgs-8"],
+			[data-astro-transition=back][data-astro-transition-fallback="old"][data-astro-transition-scope="astro-36ssibgs-8"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeOut; }[data-astro-transition=back][data-astro-transition-fallback="new"] [data-astro-transition-scope="astro-36ssibgs-8"],
+			[data-astro-transition=back][data-astro-transition-fallback="new"][data-astro-transition-scope="astro-36ssibgs-8"] { 
+	animation-duration: 180ms;
+	animation-timing-function: cubic-bezier(0.76, 0, 0.24, 1);
+	animation-fill-mode: both;
+	animation-name: astroFadeIn; }</style></head> <body class="bg-background font-app text-foreground selection:bg-accent/75 selection:text-accent-foreground flex min-h-svh flex-col">    <a id="skip-to-content" href="#main-content" class="bg-background text-accent absolute inset-s-16 -top-full z-50 px-3 py-2 backdrop-blur-lg transition-all focus:top-4"> 跳转到正文 </a> <header class="app-layout flex flex-col items-center justify-between sm:flex-row"> <div class="border-border bg-background relative flex w-full items-baseline justify-between border-b py-4 sm:items-center sm:py-6"> <a href="/" class="absolute py-1 text-xl leading-8 font-semibold whitespace-nowrap sm:static sm:my-auto sm:text-2xl sm:leading-none"> 开发与阅读 </a> <nav id="nav-menu" class="flex w-full flex-col items-center sm:ms-2 sm:flex-row sm:justify-end sm:space-x-4 sm:py-0"> <button id="menu-btn" class="focus-outline self-end p-2 sm:hidden" aria-label="打开菜单" aria-expanded="false" aria-controls="menu-items" data-label-open="打开菜单" data-label-close="关闭菜单"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden" viewBox="0 0 24 24" id="close-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M18 6 6 18M6 6l12 12" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="icon icon-tabler icons-tabler-outline icon-tabler-menu-deep" viewBox="0 0 24 24" id="menu-icon"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 6h16M7 12h13M10 18h10" /></svg> </button> <ul id="menu-items" class="[&>li>a]:hover:text-accent mt-4 hidden w-44 grid-cols-2 place-content-center gap-2 sm:mt-0 sm:flex sm:w-auto sm:gap-x-5 sm:gap-y-0 sm:[&>li]:h-8 [&>li>a]:block [&>li>a]:px-4 [&>li>a]:py-3 [&>li>a]:text-center [&>li>a]:font-medium sm:[&>li>a]:px-2 sm:[&>li>a]:py-1"> <li class="col-span-2"> <a href="/posts/" class="active-nav"> 文章 </a> </li> <li class="col-span-2"> <a href="/categories/">
+栏目
+</a> </li> <li class="col-span-2"> <a href="/about/"> 关于 </a> </li> <li class="col-span-2"> <a href="/archives/" title="归档" aria-label="归档" class="group inline-flex items-center gap-1 hover:text-accent focus-outline flex size-full justify-center p-3 sm:relative sm:size-8 sm:p-0">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="hidden sm:absolute sm:top-1/2 sm:left-1/2 sm:block sm:size-6 sm:-translate-x-1/2 sm:-translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v0a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4" /></svg> <span class="sm:sr-only">归档</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <a href="/search/" title="搜索" aria-label="搜索" class="group inline-flex items-center gap-1 hover:text-accent focus-outline relative size-8">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-1/2 left-1/2 size-6 -translate-x-1/2 -translate-y-1/2" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M21 21l-6-6" /></svg> <span class="sr-only">搜索</span>  </a> </li> <li class="col-span-1 flex items-center justify-center"> <button id="theme-btn" class="focus-outline hover:[&>svg]:stroke-accent relative size-12 p-4 sm:size-8" title="切换深浅色" aria-label="auto" aria-live="polite"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 3h.393a7.5 7.5 0 0 0 7.92 12.446A9 9 0 1 1 12 2.992z" /></svg> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="absolute top-[50%] left-[50%] translate-[-50%] scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M14.828 14.828a4 4 0 1 0-5.656-5.656 4 4 0 0 0 5.656 5.656M6.343 17.657l-1.414 1.414M6.343 6.343 4.929 4.929M17.657 6.343l1.414-1.414M17.657 17.657l1.414 1.414M4 12H2M12 4V2M20 12h2M12 20v2" /></svg> </button> </li> </ul> </nav> </div> </header> <script type="module">function c(){const e=document.querySelector("#menu-btn"),t=document.querySelector("#menu-items"),n=document.querySelector("#menu-icon"),s=document.querySelector("#close-icon");if(!e||!t||!n||!s)return;const a=e.dataset.labelOpen??"Open menu",l=e.dataset.labelClose??"Close menu";e.addEventListener("click",()=>{const o=e.getAttribute("aria-expanded")==="true";e.setAttribute("aria-expanded",o?"false":"true"),e.setAttribute("aria-label",o?a:l),t.classList.toggle("hidden"),t.classList.toggle("grid"),n.classList.toggle("hidden"),s.classList.toggle("hidden")})}c();document.addEventListener("astro:after-swap",c);</script> <div class="app-layout flex items-center justify-start"><a id="back-button" href="/" class="group inline-flex items-center gap-1 hover:text-accent focus-outline hover:text-foreground/75 -ms-2 mt-8 mb-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="m15 6-6 6 6 6" /></svg><span>返回列表</span> </a></div><script type="module">function o(){const t=document.querySelector("#back-button"),e=sessionStorage.getItem("backUrl");e&&t&&(t.href=e)}document.addEventListener("astro:page-load",o);o();</script> <main id="main-content" class="app-layout" data-pagefind-body> <a href="/categories/go/" class="text-accent mb-4 block w-fit text-sm font-medium" data-pagefind-filter="栏目"> Go </a>  <h1 style="view-transition-name:u004eceu0078c1u0076d8u0065e5u005fd7u005230u005e42u007b49u00843du005e93u00ff1au0091cdu0065b0u007406u0089e3u006d88u00606fu00961fu005217u0053efu009760u006027u004e0eu009009u00578b" class="text-foreground inline-block text-2xl leading-snug font-bold sm:text-3xl"> 从磁盘日志到幂等落库：重新理解消息队列可靠性与选型 </h1> <div class="my-2 flex flex-wrap items-center gap-x-2 gap-y-1"> <div class="text-muted-foreground flex items-center gap-x-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 min-w-5.5" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM16 3v4M8 3v4M4 11h16M7 14h.013M10.01 14h.005M13.01 14h.005M16.015 14h.005M13.015 17h.005M7.01 17h.005M10.01 17h.005" /></svg>  <time class="text-sm sm:text-base" datetime="2026-12-11T06:00:00.000Z"> 2026 年 12 月 11 日 </time> </div> <span aria-hidden="true" class="text-muted-foreground">|</span> <div class="text-muted-foreground flex items-center gap-x-1.5"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-5 min-w-5" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0" /><path d="M12 7v5l3 3" /></svg> <span class="text-sm sm:text-base"> 预计阅读 22 分钟 </span> </div> <span aria-hidden="true" class="text-muted-foreground max-sm:hidden hidden">
+|
+</span>  </div> <article id="article" class="mt-8 w-full app-prose max-w-app prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)"> <p>很长一段时间里，我对消息队列的印象停留在两套分开的模型上：一类是像 Redis List 那样的队列，消息放进去，多个消费者谁抢到算谁的，拿走就没了；另一类是像 Pub/Sub 那样的广播，发一个事件出去，所有订阅者都能收到。小流量业务里拿队列串行解耦时，这套理解足够应付日常开发。</p>
+<p>可一旦放到电商支付链路里，这两种模型马上会打架。用户付完一笔订单，后台既要给积分服务和物流服务<strong>各自发一份完整通知</strong>（跨业务广播），又要让积分服务自己部署的多台机器<strong>分摊流量、不能把同一笔订单算两遍</strong>（同业务竞争），还得在发版、宕机、网络超时和下游重放时做到既不丢单、也不多发积分。</p>
+<p>顺着这条 <code>order.paid</code> 链路把磁盘文件、内核拷贝路径、两端 ACK 和本地 MySQL 事务逐段拆开，并在本机 <strong>Apache Kafka 3.9（KRaft）+ MySQL 8.4 + Go 1.25.8（<code>franz-go</code>）</strong> 上跑完实验后，以前零散的概念终于咬成了一整套齿轮。本文是消息队列复盘的上篇，聚焦<strong>模型、底层存储与选型、全链路不丢消息、以及消费幂等</strong>；下篇继续聊顺序消息、延迟关单、死信队列、Rebalance 与千万级积压治理。完整可运行代码放在 <a href="https://github.com/julesChu12/blog-code/tree/main/go/mq">MQ 实战示例目录</a>。</p>
+<h2 id="目录">目录</h2>
+<p></p><details><summary>展开文章目录</summary><p></p>
+<ul>
+<li><a href="#%E5%B9%BF%E6%92%AD%E5%92%8C%E7%AB%9E%E4%BA%89%E6%80%8E%E4%B9%88%E7%BB%9F%E4%B8%80%E5%88%B0%E4%B8%80%E5%A5%97%E7%A3%81%E7%9B%98%E6%96%87%E4%BB%B6%E9%87%8C">广播和竞争怎么统一到一套磁盘文件里</a>
+<ul>
+<li><a href="#%E6%8E%80%E5%BC%80%E6%9C%AC%E5%9C%B0%E7%A3%81%E7%9B%98%E4%B8%8A%E7%9A%84-log-%E6%96%87%E4%BB%B6%E5%92%8C%E8%BF%9B%E5%BA%A6%E8%A1%A8">掀开本地磁盘上的 <code>.log</code> 文件和进度表</a></li>
+</ul>
+</li>
+<li><a href="#%E5%85%A8%E5%86%99%E7%A3%81%E7%9B%98%E4%B8%BA%E4%BB%80%E4%B9%88%E5%8F%8D%E8%80%8C%E5%BF%AB%E4%BB%A5%E5%8F%8A%E4%B8%89%E6%AC%BE-mq-%E6%80%8E%E4%B9%88%E9%80%89">全写磁盘为什么反而快，以及三款 MQ 怎么选</a>
+<ul>
+<li><a href="#%E9%A1%BA%E5%BA%8F%E8%BF%BD%E5%8A%A0%E5%86%99%E4%BB%A5%E5%8F%8A-5000-%E4%B8%AA-topic-%E9%80%80%E5%8C%96%E6%88%90%E9%9A%8F%E6%9C%BA%E5%86%99%E7%9A%84%E7%9C%9F%E7%9B%B8">顺序追加写，以及 5000 个 Topic 退化成随机写的真相</a></li>
+<li><a href="#os-page-cache-%E5%88%B0%E5%BA%95%E4%B8%A2%E4%B8%8D%E4%B8%A2%E6%95%B0%E6%8D%AE">OS Page Cache 到底丢不丢数据</a></li>
+<li><a href="#%E9%9B%B6%E6%8B%B7%E8%B4%9D-sendfile-%E4%B8%8E-mmap%E4%BB%A5%E5%8F%8A%E4%B8%BA%E4%BB%80%E4%B9%88-kafka-%E4%B8%8D%E5%81%9A-tag-%E8%BF%87%E6%BB%A4">零拷贝 <code>sendfile</code> 与 <code>mmap</code>，以及为什么 Kafka 不做 Tag 过滤</a></li>
+<li><a href="#%E4%B8%89%E6%AC%BE%E4%B8%BB%E6%B5%81-mq-%E7%9A%84%E5%B7%A5%E7%A8%8B%E9%80%89%E5%9E%8B%E8%BE%B9%E7%95%8C">三款主流 MQ 的工程选型边界</a></li>
+</ul>
+</li>
+<li><a href="#%E5%85%A8%E9%93%BE%E8%B7%AF%E4%B8%8D%E4%B8%A2%E6%B6%88%E6%81%AF%E4%B8%A4%E7%AB%AF-ack-%E4%B8%8E-dbmq-%E4%B8%80%E8%87%B4%E6%80%A7">全链路不丢消息：两端 ACK 与 DB/MQ 一致性</a>
+<ul>
+<li><a href="#%E4%B8%89%E6%AE%B5%E9%98%B2%E4%B8%A2%E4%B8%8E%E4%B8%A4%E7%AB%AF-ack-%E7%A1%AE%E8%AE%A4%E6%9C%BA%E5%88%B6">三段防丢与两端 ACK 确认机制</a></li>
+<li><a href="#db-%E8%90%BD%E5%BA%93%E4%B8%8E%E5%8F%91-mq-%E6%80%8E%E4%B9%88%E4%BF%9D%E8%AF%81%E5%8E%9F%E5%AD%90%E4%B8%80%E8%87%B4">DB 落库与发 MQ 怎么保证原子一致</a></li>
+</ul>
+</li>
+<li><a href="#%E4%B8%8D%E4%B8%A2%E7%9A%84%E5%BF%85%E7%84%B6%E4%BB%A3%E4%BB%B7%E9%87%8D%E5%A4%8D%E6%B6%88%E8%B4%B9%E4%B8%8E%E5%9B%9B%E5%A5%97%E5%B9%82%E7%AD%89%E8%90%BD%E5%9C%B0">不丢的必然代价：重复消费与四套幂等落地</a>
+<ul>
+<li><a href="#%E5%B9%82%E7%AD%89%E9%94%AE%E9%81%BF%E5%9D%91%E4%B8%8E%E5%9B%9B%E5%A5%97%E8%90%BD%E5%9C%B0%E6%96%B9%E6%A1%88">幂等键避坑与四套落地方案</a></li>
+</ul>
+</li>
+</ul>
+<p></p></details><p></p>
+<h2 id="广播和竞争怎么统一到一套磁盘文件里">广播和竞争怎么统一到一套磁盘文件里</h2>
+<p>没有 MQ 时，支付接口里同步去调积分、物流和短信，任何一个下游变慢就会拖死支付主链路，新增一个发券服务还要改支付核心代码，大促瞬时流量更是会直接把下游数据库打穿。引入消息队列，本质上是在同时做三件事：<strong>异步解耦、多下游广播扇出、以及大促削峰填谷</strong>。</p>
+<p>如果直接拿 Redis List 顶上去，马上会撞上两堵墙：第一，积分服务把消息 <code>POP</code> 走之后队列里就没了，物流服务根本拿不到同一条支付事件；第二，消息消费完就删，下游出 Bug 想把过去十分钟的事件重新算一遍，根本无从回溯。</p>
+<p>Kafka 和 RocketMQ 的解法朴素得有些出人意料——底层压根没有区分“队列”和“广播”两套存储，而是用<strong>多条只追加、不删除的磁盘日志文件 + 每个消费组一张进度表</strong>把两件事统一了。</p>
+<h3 id="掀开本地磁盘上的-log-文件和进度表">掀开本地磁盘上的 <code>.log</code> 文件和进度表</h3>
+<p>在本机 <code>kafka-learn</code> 容器里建一个 3 分区的 Topic，往 <code>P0 / P1 / P2</code> 各发 3 条订单支付消息后，直接看 Kafka 数据目录里的物理文件：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>/tmp/kafka-logs/demo.order.paid.1796872625-0/00000000000000000000.log  (327B)</span></span>
+<span class="line"><span>/tmp/kafka-logs/demo.order.paid.1796872625-1/00000000000000000000.log  (327B)</span></span>
+<span class="line"><span>/tmp/kafka-logs/demo.order.paid.1796872625-2/00000000000000000000.log  (327B)</span></span></code></pre>
+<p>用自带的 <code>kafka-dump-log.sh</code> 把 <code>P0</code> 这 327 字节拆开看，里面就是三条紧挨着顺序追加的记录：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>[第   0 ~ 108 字节] offset=0  size=109B  key=order:1001  payload={"order_id":1001,"amount":9900}</span></span>
+<span class="line"><span>[第 109 ~ 217 字节] offset=1  size=109B  key=order:1004  payload={"order_id":1004,"amount":9900}</span></span>
+<span class="line"><span>[第 218 ~ 326 字节] offset=2  size=109B  key=order:1007  payload={"order_id":1007,"amount":9900}</span></span></code></pre>
+<p>这里最容易混淆、但想通之后最透彻的事实只有两条：</p>
+<ol>
+<li><strong>写入时分流不复制</strong>：一个 Topic 的多个 Partition（RocketMQ 里叫 <code>MessageQueue</code>）就像 MySQL 分表或者邮局里并排的三条投递管道。订单 <code>1001</code> 只会被路由进 <code>P0</code> 的 <code>offset=0</code>，订单 <code>1002</code> 只进了 <code>P1</code> 的 <code>offset=0</code>，订单 <code>1003</code> 只进了 <code>P2</code> 的 <code>offset=0</code>。同一条事件绝不会往三个分区各存一份，而且消费完之后磁盘上的这 327 字节<strong>并不会被删除</strong>，而是按保留策略（例如默认 7 天）留在日志里。</li>
+<li><strong>读取时按组记进度、组内按分区承包</strong>：Kafka 在内置 Topic <code>__consumer_offsets</code> 里按 <code>(消费组, Topic, 分区)</code> 分别记录每个组读到哪一行了。前面跑完实验后查容器里的真实进度表长这样：</li>
+</ol>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>GROUP           TOPIC                         PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG</span></span>
+<span class="line"><span>group-points    demo.order.paid.1796872625    0          3               3               0</span></span>
+<span class="line"><span>group-points    demo.order.paid.1796872625    1          3               3               0</span></span>
+<span class="line"><span>group-points    demo.order.paid.1796872625    2          3               3               0</span></span>
+<span class="line"><span>---</span></span>
+<span class="line"><span>group-ship      demo.order.paid.1796872625    0          3               3               0</span></span>
+<span class="line"><span>group-ship      demo.order.paid.1796872625    1          3               3               0</span></span>
+<span class="line"><span>group-ship      demo.order.paid.1796872625    2          3               3               0</span></span></code></pre>
+<p>盯着这两样东西，整个消费模型就自己推出来了：</p>
+<ul>
+<li><strong>跨组是广播</strong>：<code>group-points</code>（积分组）和 <code>group-ship</code>（物流组）共享硬盘上同一份 <code>.log</code> 文件，只是各自在进度表里维护自己的行号。哪天积分算错了要重放过去十分钟的数据，只需要把 <code>group-points</code> 的 Offset 往回调，不用上游重发，也不会连累 <code>group-ship</code> 重复发货。</li>
+<li><strong>组内是并行分工，且单分区独占</strong>：同一时刻，一个 Partition 只能承包给同组里的<strong>某一台</strong>消费者实例。积分组部署 2 台机器读 3 个分区时，两台机器<strong>同时在并行干活</strong>（并非一主一备），#1 读 <code>P1/P2</code>、#2 读 <code>P0</code>，各推各的分区 Offset，互相碰不到同一笔订单。</li>
+<li><strong>组内并发上限等于分区数</strong>：既然一个分区同组只能分给 1 台机器，3 分区的 Topic 在同组里开 4 个消费者，多出来的第 4 台就会彻底空转，变成纯热备。</li>
+</ul>
+<p>用 <code>franz-go</code> 写一个并发验证程序（完整代码见 <a href="https://github.com/julesChu12/blog-code/blob/main/go/mq/kafka-basics/main.go">mq/kafka-basics/main.go</a>），开 <code>-race</code> 连本地 Kafka 3.9 实跑结果如下：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>=== 2. 验证广播解耦：积分组 &#x26; 物流组各自消费完整一份 ===</span></span>
+<span class="line"><span>  ConsumerGroup=group-points   (2 个消费者实例) -> 合计收到 9/9 条:</span></span>
+<span class="line"><span>    消费者 #1: 负责分区=[1 2] 收到=6 条</span></span>
+<span class="line"><span>    消费者 #2: 负责分区=[0] 收到=3 条</span></span>
+<span class="line"><span>  ConsumerGroup=group-ship     (1 个消费者实例) -> 合计收到 9/9 条:</span></span>
+<span class="line"><span>    消费者 #1: 负责分区=[0 1 2] 收到=9 条</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 3. 验证分区上限：同组启动 4 个消费者抢 3 个分区 ===</span></span>
+<span class="line"><span>  ConsumerGroup=group-over-scale (4 个消费者实例) -> 合计收到 9/9 条:</span></span>
+<span class="line"><span>    消费者 #1: 负责分区=[1] 收到=3 条</span></span>
+<span class="line"><span>    消费者 #2: 负责分区=[0] 收到=3 条</span></span>
+<span class="line"><span>    消费者 #3: 负责分区=[2] 收到=3 条</span></span>
+<span class="line"><span>    消费者 #4: 负责分区=[] 收到=0 条 &#x3C;-- 闲置！分区不够分了</span></span></code></pre>
+<p>顺便提一句消费方向：Kafka、RocketMQ 底层清一色是 <strong>Consumer 主动长轮询 Pull</strong>。Broker 并不知道下游此刻的 MySQL 扛不扛得住，盲目 Push 很容易把慢消费者直接打爆 OOM；改成消费者按自己的消化能力主动拉取，天然自带背压保护。RocketMQ API 里的 <code>DefaultMQPushConsumer</code> 只是名字叫 Push，底层依然是 SDK 起线程在不停 Pull 后回调业务代码。</p>
+<h2 id="全写磁盘为什么反而快以及三款-mq-怎么选">全写磁盘为什么反而快，以及三款 MQ 怎么选</h2>
+<p>刚看完 <code>.log</code> 文件，最自然的直觉反问就是：Redis 靠纯内存才快，Kafka 把每条消息老老实实写进硬盘，凭什么单机吞吐也能飙到几十万甚至百万 TPS？答案藏在四项操作系统与存储层面的配合里。</p>
+<h3 id="顺序追加写以及-5000-个-topic-退化成随机写的真相">顺序追加写，以及 5000 个 Topic 退化成随机写的真相</h3>
+<p>磁盘最怕的不是写数据，而是随机寻址。Kafka 的 <code>.log</code> 文件永远只在末尾追加，过期后整段删除文件，从不原地修改中间字节。在单个或几十个分区上，哪怕普通机械硬盘顺序追加也能跑到几百 MB/s。</p>
+<p>但一旦往同一个 Kafka 集群里建 <strong>5000 个业务 Topic</strong>（假设每个 4 分区，共 20000 个活跃 <code>.log</code> 文件），情况就反过来了。站在单个文件视角，它还在末尾追加；但站在<strong>整块物理磁盘</strong>视角，这 2 万个文件分布在天南海北的物理块上，流量随机打进不同 Topic 时，机械盘磁头在 2 万个位置间疯狂寻道，物理上彻底退化成随机写。哪怕换成没有磁头的 NVMe SSD，同样 100 MB/s 的写入被稀释到 2 万个文件后，每个文件每秒只攒下 5 KB，OS 后台刷脏页变成海量 4 KB~8 KB 小块写放大，同时生产者按分区攒批（Batching）的红利也一并稀释失效。线上用 <code>iostat -x 1</code> 一眼就能判定：<code>wareq-sz</code>（平均写块大小）从几百 KB 暴跌到几 KB，<code>%util</code> 和 <code>w_await</code> 飙高，总带宽 <code>wMB/s</code> 却掉成零头。</p>
+<p><strong>RocketMQ 专门针对这个痛点改了存储布局</strong>：不管建多少个 Topic，所有消息全部汇聚顺序追加到<strong>同一份 1 GB 切段的 <code>CommitLog</code></strong> 末尾，确保物理写盘永远是一条纯顺序流；后台再异步派生极小的 <code>ConsumeQueue</code> 索引供各消费队列查位置。代价是读消息比 Kafka 多跳一次索引，换来的是几千个业务 Topic 并发写入依然稳如直线。</p>
+<h3 id="os-page-cache-到底丢不丢数据">OS Page Cache 到底丢不丢数据</h3>
+<p>Kafka 写盘并不会每条消息都强行 <code>fsync</code> 死等落物理盘，而是调用 <code>write()</code> 写进 Linux 内核的 <strong>Page Cache（页缓存）</strong> 就返回，由内核后台成批异步刷盘。这么做有两个额外红利：一是线上 99% 的热消费紧跟生产者尾巴，直接从内核内存命中热数据，压根不用读盘；二是避开了 JVM 大堆内存的 GC 抖动，进程重启后内核页缓存仍在。</p>
+<p>Page Cache 丢不丢数据要分两种故障看：</p>
+<ul>
+<li><strong>仅仅是 Kafka 进程崩溃或 <code>kill -9</code>，机器没断电</strong>：数据不丢，因为 Page Cache 归 Linux 内核管，OS 照样会刷盘。</li>
+<li><strong>整台物理机突然拔电源或内核宕机</strong>：单机未刷盘的那段内存一定会丢。</li>
+</ul>
+<p>Kafka 的取舍是：与其靠单机强制 <code>fsync</code> 把吞吐打掉几十倍，不如把同一批消息同步复制到 <strong>3 台不同物理机架的副本</strong>的 Page Cache 里——三台机器在同一毫秒同时掉电的概率极低，靠多副本容灾换取高吞吐。RocketMQ 则把选择权留给了配置：默认 <code>ASYNC_FLUSH</code> 同样走 Page Cache + 主从副本，极严苛金融账本可以切到 <code>SYNC_FLUSH</code> 强制同步刷盘。</p>
+<h3 id="零拷贝-sendfile-与-mmap以及为什么-kafka-不做-tag-过滤">零拷贝 <code>sendfile</code> 与 <code>mmap</code>，以及为什么 Kafka 不做 Tag 过滤</h3>
+<p>传统服务端把磁盘文件发给客户端（<code>read</code> + <code>write</code>），数据要搬四趟：硬盘经 DMA 进内核 Page Cache → <strong>CPU 拷进用户态内存</strong> → <strong>CPU 再原样拷回内核 Socket 缓冲</strong> → DMA 进网卡。Kafka Broker 根本不改消息内容，中间两趟 CPU 拷贝纯属浪费。</p>
+<p>Kafka 的做法并不是自己写什么底层汇编，而是直接调 Linux 系统调用 <strong><code>sendfile()</code></strong>（Java 里是 <code>FileChannel.transferTo</code>；顺带一提，Go 标准库里写 <code>io.Copy(tcpConn, osFile)</code> 时底层同样会自动走 Linux <code>sendfile</code>）。内核把 Page Cache 的内存地址和长度直接交给支持 Scatter-Gather 的网卡描述符，由 DMA 直接从页缓存搬到网卡，<strong>CPU 拷贝次数降为 0</strong>，彻底绕过用户态。</p>
+<p>这也是为什么 Kafka 天生不做 Broker 端按 Tag 或消息体过滤：生产者发来的压缩批原样落盘、原样 <code>sendfile</code> 甩出网卡，Broker 连解压都不做；如果要在服务端按内容过滤，就必须把字节拷进用户态解压拆包，零拷贝和批量透传当场作废（同理，Broker 开启 TLS/SSL 加密时 <code>sendfile</code> 也会退回普通拷贝）。</p>
+<p>而 RocketMQ 选择用 <strong><code>mmap</code>（内存映射）</strong> 把 1 GB 的 <code>CommitLog</code> 和 <code>ConsumeQueue</code> 映射成进程可直接访问的内存数组（仍需 1 次 CPU 拷贝进 Socket 缓冲），并且把每条 <code>ConsumeQueue</code> 索引设计成固定 <strong>20 字节</strong>：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>[ 8 字节: CommitLog 物理偏移 ] + [ 4 字节: 消息长度 ] + [ 8 字节: Tag 的 HashCode ] = 20 字节</span></span></code></pre>
+<p>物流组订阅 <code>Tag=paid</code> 时，RocketMQ Broker 只扫极小的 <code>ConsumeQueue</code> 比对最后 8 字节哈希值，不匹配直接跳过，连 <code>CommitLog</code> 正文碰都不碰；匹配了才拎出正文发给客户端做精确字符串复核。</p>
+<h3 id="三款主流-mq-的工程选型边界">三款主流 MQ 的工程选型边界</h3>
+<p>把上面的物理结构铺开后，三款 MQ 的定位其实非常清楚：</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th align="left">维度</th><th align="left">Kafka</th><th align="left">RocketMQ</th><th align="left">RabbitMQ</th></tr></thead><tbody><tr><td align="left">核心定位</td><td align="left">分布式日志管道（吞吐与流生态首选）</td><td align="left">电商/金融业务型 MQ（特性齐全）</td><td align="left">复杂路由、微秒级低延迟队列</td></tr><tr><td align="left">存储模型</td><td align="left">每 Partition 独立 <code>.log</code> + <code>sendfile</code></td><td align="left">统一单份 <code>CommitLog</code> + <code>ConsumeQueue</code> + <code>mmap</code></td><td align="left">内存队列为主，消费即删</td></tr><tr><td align="left">Topic 规模</td><td align="left">几十～几百个（过多会退化随机写）</td><td align="left">可稳扛几千个业务 Topic</td><td align="left">中低吞吐、路由规则复杂场景</td></tr><tr><td align="left">原生业务特性</td><td align="left">极简（延迟/死信/事务需业务层拼装）</td><td align="left">原生内置延迟、阶梯重试、DLQ、Tag 过滤、事务半消息</td><td align="left">原生支持 Exchange 路由、TTL 与 DLX</td></tr><tr><td align="left">千万级积压</td><td align="left">磁盘日志模型，积压几乎不影响写入</td><td align="left">磁盘日志模型，抗积压极强</td><td align="left">内存积压过多会导致吞吐暴跌</td></tr></tbody></table>
+<p>结合 Go 后端实战，经验上可以按两句话拍板：日志流、高吞吐解耦以及云原生 Go 团队优先 <strong>Kafka</strong>（按核心事件拆成 <code>order.created</code>、<code>order.paid</code> 等独立 Topic）；如果中台要建几千个 Topic 且重度依赖延迟关单、事务半消息和 Tag 过滤，选 <strong>RocketMQ</strong>；中小流量只要微秒级低延迟与复杂路由再考虑 <strong>RabbitMQ</strong>。</p>
+<blockquote><p>生产上还要守住一条运维边界：示例程序里为了本地可重复运行，在代码里调用了 <code>CreateTopicsRequest</code>；真实线上必须通过运维管控台或工单建 Topic，并将 Broker 的 <code>auto.create.topics.enable</code> 设为 <code>false</code>，避免手滑拼错名字自动建出单分区单副本的野 Topic，也防止业务随意扩张 Topic 数量。</p></blockquote>
+<h2 id="全链路不丢消息两端-ack-与-dbmq-一致性">全链路不丢消息：两端 ACK 与 DB/MQ 一致性</h2>
+<p>把消息从支付服务送到积分库，链路像三节相接的水管——<strong>Producer 发送、Broker 存储复制、Consumer 消费确认</strong>，任何一节漏水都会丢单。</p>
+<h3 id="三段防丢与两端-ack-确认机制">三段防丢与两端 ACK 确认机制</h3>
+<ol>
+<li><strong>生产端 ACK（Producer → Broker）</strong>：Kafka 有三档 <code>acks</code>。<code>acks=0</code> 发进网卡缓冲就返回，极易丢；<code>acks=1</code> 只等 Leader 写进自己 Page Cache 就回 OK，一旦 Leader 在同步给 Follower 之前断电，已确认的消息会永久消失；核心业务必须配 <strong><code>acks=all</code></strong>（等待 ISR 内所有同步副本写完），并开启发送失败重试与发送幂等（<code>enable.idempotence=true</code>，<code>franz-go</code> 默认开启）。对应 RocketMQ 要用同步发送 <code>SendSync</code> 等 <code>SEND_OK</code>，避免用 <code>SendOneway</code>。</li>
+<li><strong>Broker 内部副本防线</strong>：很多线上事故出在「明明配了 3 副本 + <code>acks=all</code>，为什么还是丢单？」。原因是两个 Follower 网络卡顿掉出同步副本集合 <strong>ISR</strong> 后，ISR 里只剩 Leader 一个光杆司令，<code>acks=all</code> 悄悄退化成了单副本写！因此 Broker 端必须配齐三件套：
+<ul>
+<li><code>replication.factor >= 3</code>（跨机架多副本）；</li>
+<li><strong><code>min.insync.replicas = 2</code></strong>（强迫 ISR 至少有 2 个副本写入成功，否则直接拒写报错，绝不偷偷降级）；</li>
+<li><strong><code>unclean.leader.election.enable = false</code></strong>（禁止落后太多的非 ISR 副本强行上位截断新数据）。
+对应 RocketMQ 为主从同步复制 <code>SYNC_MASTER</code>。</li>
+</ul>
+</li>
+<li><strong>消费端手动 ACK（Broker → Consumer）</strong>：消费端有两个常见死法——一是开着默认自动提交（每 5 秒把拉到内存的最大 Offset 交上去），刚处理到第 10 条进程 OOM 重启，后面 90 条直接漏单；二是关了自动提交，但代码里收到消息顺手 <code>go handle(msg)</code> 扔进后台协程就立刻提交 Offset，协程没落库进程被杀照样丢单。正确顺序只有一条：<strong>关闭自动提交，严格等本地数据库事务 <code>COMMIT</code> 成功后，再同步手动提交 Offset</strong>（RocketMQ 里则是在落库成功后才返回 <code>CONSUME_SUCCESS</code>，失败返回 <code>RECONSUME_LATER</code>）。</li>
+</ol>
+<h3 id="db-落库与发-mq-怎么保证原子一致">DB 落库与发 MQ 怎么保证原子一致</h3>
+<p>回到最经典的工程难题：用户付完钱，既要改 MySQL <code>orders</code> 为 <code>PAID</code>，又要往 Kafka 发 <code>order.paid</code>。无论怎么直接拼都会在故障时裂开：</p>
+<ul>
+<li>先写 MySQL 再发 Kafka：提交完 DB 后发 Kafka 超时或进程被杀，漏发消息；</li>
+<li>先发 Kafka 再写 MySQL：下游把货发了，MySQL 回滚，凭空送货；</li>
+<li>把 <code>ProduceSync</code> 塞进 MySQL 事务里：一来 Kafka 抖动几秒就会把 MySQL 行锁和连接池一起拖死；二来就算发送成功，最后 <code>tx.Commit()</code> 失败回滚时，已经发出去的消息根本撤不回来。</li>
+</ul>
+<p>工业界真正扛得住生产的是两套方案：</p>
+<ul>
+<li><strong>本地消息表（Transactional Outbox，Kafka 首选、全 MQ 通用）</strong>：支付接口里压根不碰 MQ 网络，而是在<strong>同一个 MySQL 本地事务</strong>里同时写入 <code>orders</code> 和 <code>outbox_events(status='PENDING')</code>，靠单库事务保证 100% 原子一致；再由后台 Relay Worker 用 <code>FOR UPDATE SKIP LOCKED</code>（支持多实例并行扫表不抢重）捞取 <code>PENDING</code> 事件，以 <code>acks=all</code> 同步投递 Kafka 成功后更新为 <code>SENT</code>；发失败就保持 <code>PENDING</code> 下一轮补发。超高并发下不想扫表时，直接把 Relay 换成 <strong>Canal / Debezium 订阅 <code>outbox_events</code> 的 Binlog（CDC）</strong> 自动推送 Kafka。</li>
+<li><strong>RocketMQ 原生事务消息（Half Message + 定时回查）</strong>：生产者先发一条对消费者不可见的半消息到 Broker → 执行本地 MySQL 事务 → 根据结果发 <code>Commit</code> 或 <code>Rollback</code>。若提交完 DB 还没发 <code>Commit</code> 就断电，RocketMQ Broker 会定时主动回调生产者的回查接口查 DB 状态兜底放行。</li>
+</ul>
+<p>下面这段代码节选自 <a href="https://github.com/julesChu12/blog-code/blob/main/go/mq/outbox-reliable/main.go">mq/outbox-reliable/main.go</a>，演示了同一事务落库和带故障重试的 Outbox 中继核心：</p>
+<pre class="astro-code astro-code-themes min-light night-owl has-highlighted mt-8" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="go"><code><span class="line"><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">// 1. 业务表与本地消息表放在同一个 MySQL 本地事务里，要么同成，要么同滚</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">func</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> payOrderAtomic</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">ctx</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB"> context</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">Context</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">db</span><span style="--shiki-light:#D32F2F;--shiki-dark:#7FDBCA"> *</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">sql</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">DB</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">topic</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> string</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">orderID</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">amount</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> int64</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">error</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">	tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> db</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">BeginTx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ctx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874">nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> !=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		return</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> err</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	}</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	defer</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">Rollback</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">()</span></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> _</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">ExecContext</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ctx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">		`</span><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">INSERT INTO mq_orders (order_id, amount, status) VALUES (?, ?, 'PAID')</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">`</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		orderID</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">amount</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	); </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> !=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		return</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> err</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	}</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> _</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">ExecContext</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ctx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line highlighted"><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">		`</span><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">INSERT INTO mq_outbox_events (event_id, topic, msg_key, payload, status) VALUES (?, ?, ?, ?, 'PENDING')</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">`</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		ev</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">EventID</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">topic</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">fmt</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">Sprintf</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">"</span><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">order:</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874">%d</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">"</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">orderID</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">), </span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA">string</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">body</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">),</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	); </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> !=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		return</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> err</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	}</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	return</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">Commit</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">()</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">}</span></span></code><span class="absolute py-1 text-foreground text-xs font-medium leading-4 pl-4 pr-2 before:inline-block before:size-1 before:bg-green-500 before:rounded-full before:absolute before:top-[45%] before:left-2 left-2 top-(--file-name-offset) border rounded-md bg-background">outbox-reliable/main.go</span></pre>
+<p>在本机同时连 MySQL 8.4 和 Kafka 3.9，并发提交 6 笔支付订单，并故意对第一条中继投递注入一次网络超时故障，<code>-race</code> 实测输出如下：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>=== 1. 并发支付 6 笔订单（订单表 + 本地消息表同事务原子提交）===</span></span>
+<span class="line"><span>  MySQL 事务提交完成：orders=6, outbox PENDING=6</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 2. Outbox Relay 轮询补发（acks=all，含首次超时重试验证）===</span></span>
+<span class="line"><span>  -- Relay 第 1 轮扫表 --</span></span>
+<span class="line"><span>  [Relay 模拟故障] event=evt-paid-2004 首次发 Kafka 网络超时 -> 保持 PENDING 等下一轮重试</span></span>
+<span class="line"><span>  [Relay 投递成功] event=evt-paid-2005 -> Partition=2 Offset=0 -> Outbox 标记 SENT</span></span>
+<span class="line"><span>  ...（其余 4 条成功）</span></span>
+<span class="line"><span>  -- Relay 第 2 轮扫表 --</span></span>
+<span class="line"><span>  [Relay 投递成功] event=evt-paid-2004 -> Partition=1 Offset=0 -> Outbox 标记 SENT</span></span>
+<span class="line"><span>  Relay 完成：SENT=6, PENDING=0（0 丢失）</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 3. 消费端禁用自动提交，先处理业务再手动 CommitRecords (ACK) ===</span></span>
+<span class="line"><span>  [Consumer 处理完成] order=2003 amount=9900 (P=0 Offset=0) -> 手动 ACK</span></span>
+<span class="line"><span>  ...（全部 6 笔端到端送达并手动 ACK 完成）</span></span></code></pre>
+<p><em>(工程细节：示例中为了精简代码把 <code>ProduceSync</code> 放进了 Relay 的短事务里；超高并发场景下，可以先在事务里把批次标成 <code>SENDING</code> 提交 → 事务外发 Kafka → 再更新为 <code>SENT</code>，或直接走 Binlog CDC，彻底避免事务内夹网络 IO。)</em></p>
+<h2 id="不丢的必然代价重复消费与四套幂等落地">不丢的必然代价：重复消费与四套幂等落地</h2>
+<p>顺着上面的机制再多想一步，就会碰到必然的推论：Outbox Relay 刚把消息发进 Kafka 还没来得及把 MySQL 改成 <code>SENT</code> 就重启了、或者消费者刚给用户加完积分提交 MySQL 事务还没来得及发 ACK 就被 K8s 杀了、又或者消费慢了触发 Rebalance、运营拨回 Offset 补数重放——这四种完全正常的场景下，<strong>同一笔订单都会被重复投递进来</strong>。</p>
+<p>面试里常有人追问：“Kafka 不是号称支持 Exactly-Once（EOS）吗，为什么业务还要自己写幂等？”其实 Kafka 的 EOS 靠幂等生产者和内部事务实现，<strong>只在“Kafka Topic A → 流处理 → Kafka Topic B”全程不离开 Kafka 生态时才成立</strong>；一旦消费者要写 MySQL、调第三方物流或发红包，Kafka 事务根本管不到外部系统。因此跨系统分布式链路里只有一条通行公式：<strong>MQ 层保 <code>At-Least-Once</code>（宁可重发，绝不漏发）+ 业务消费层做幂等</strong>。</p>
+<h3 id="幂等键避坑与四套落地方案">幂等键避坑与四套落地方案</h3>
+<p>第一条容易踩的坑是选错幂等键：<strong>千万不要拿 Kafka 的 <code>(Partition, Offset)</code> 或 RocketMQ 的 <code>msgId</code> 当业务幂等键</strong>。一旦生产端重试或 Outbox 重启补发，Broker 会把重发的消息当成新记录分配全新的 Offset。幂等键必须由业务上游生成并随消息体透传，例如全局唯一 <code>event_id</code>（<code>evt-paid-3001</code>）或自然业务组合键 <code>(order_id, biz_type)</code>。</p>
+<p>具体落地时，按业务特征选对应的方案：</p>
+<ol>
+<li><strong>MySQL 防重表唯一索引 + 业务写入同事务（加积分、发券、记账首选）</strong>：在同一个 MySQL 本地事务里先 <code>INSERT INTO consumed_events(event_id)</code>，再利用同一事务 <code>UPDATE user_points SET points = points + ?</code>。千万不要写成“先 <code>SELECT</code> 查在不在，不在再更新”，并发重放时两边同时查不到就会双双加分。利用唯一索引原子拦住撞车——捕获 MySQL <code>Error 1062</code> 时直接回滚、<strong>按消费成功跳过并手动 ACK</strong>（防重表按天/月分区定期清理归档）。</li>
+<li><strong>业务表状态机条件更新（零额外表，最优雅）</strong>：适合订单流转这类单向状态机，直接写 <code>UPDATE orders SET status='SHIPPED' WHERE order_id=? AND status='PAID'</code>，根据 <code>RowsAffected() == 0</code> 直接幂等跳过并 ACK。</li>
+<li><strong>乐观锁版本号（可多次覆盖更新）</strong>：适合商品改价、资料同步，消息携带递增 <code>version</code>，更新时带 <code>WHERE id=? AND version &#x3C; ?</code>，老消息重放不会覆盖新值。</li>
+<li><strong>Redis <code>SETNX</code> 的真实边界</strong>：不能拿它单独给钱、积分和库存兜底。先 <code>SETNX</code> 占坑后写 MySQL 报错如果没删 key，下次重试进来会误判已消费直接漏单；而 Redis 主从异步切换丢 key 或 TTL 到期后又挡不住历史重放。它的合理定位只有两个：允许极小概率重复的通知类业务，或者高并发场景下放在 MySQL 前面当第一层挡箭牌，最终账本仍由 MySQL 唯一索引或状态机兜死。</li>
+</ol>
+<p>核心防重事务写在 <a href="https://github.com/julesChu12/blog-code/blob/main/go/mq/idempotent-consumer/main.go">mq/idempotent-consumer/main.go</a>：</p>
+<pre class="astro-code astro-code-themes min-light night-owl has-highlighted mt-8" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="go"><code><span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">func</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> grantPointsIdempotent</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">ctx</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB"> context</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">Context</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">db</span><span style="--shiki-light:#D32F2F;--shiki-dark:#7FDBCA"> *</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">sql</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB">DB</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">ev</span><span style="--shiki-light:#6F42C1;--shiki-dark:#D6DEEB"> PointsEvent</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) (</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">duplicated</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> bool</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#D7DBE0">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> error</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) {</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">	tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> db</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">BeginTx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ctx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874">nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">)</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> !=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		return</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> false</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	}</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	defer</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">Rollback</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">()</span></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">	// 1. 先插入防重表：并发重放时 InnoDB 唯一索引只允许 1 个事务成功，其余撞 Error 1062</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> _</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">ExecContext</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ctx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line highlighted"><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">		`</span><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">INSERT INTO mq_consumed_events (event_id) VALUES (?)</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">`</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ev</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">EventID</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	); </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> !=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		if</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic"> isDuplicateKeyErr</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">) {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">			return</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> true</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874">nil</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">		}</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		return</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> false</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	}</span></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#C2C3C5;--shiki-light-font-style:inherit;--shiki-dark:#637777;--shiki-dark-font-style:italic">	// 2. 与加积分放同一事务：要么同时成功，要么同时回滚</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	if</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> _</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> :=</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478"> tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">ExecContext</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">(</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ctx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">		`</span><span style="--shiki-light:#22863A;--shiki-dark:#ECC48D">UPDATE mq_user_points SET points = points + ? WHERE user_id = ?</span><span style="--shiki-light:#22863A;--shiki-dark:#D9F5DD">`</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">		ev</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">Points</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">ev</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">UserID</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">,</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	); </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span><span style="--shiki-light:#D32F2F;--shiki-dark:#C792EA"> !=</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> nil</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB"> {</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">		return</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> false</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">err</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">	}</span></span>
+<span class="line"><span style="--shiki-light:#D32F2F;--shiki-light-font-style:inherit;--shiki-dark:#C792EA;--shiki-dark-font-style:italic">	return</span><span style="--shiki-light:#1976D2;--shiki-dark:#FF5874"> false</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">, </span><span style="--shiki-light:#24292EFF;--shiki-dark:#C5E478">tx</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">.</span><span style="--shiki-light:#6F42C1;--shiki-light-font-style:inherit;--shiki-dark:#82AAFF;--shiki-dark-font-style:italic">Commit</span><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">()</span></span>
+<span class="line"><span style="--shiki-light:#24292EFF;--shiki-dark:#D6DEEB">}</span></span></code><span class="absolute py-1 text-foreground text-xs font-medium leading-4 pl-4 pr-2 before:inline-block before:size-1 before:bg-green-500 before:rounded-full before:absolute before:top-[45%] before:left-2 left-2 top-(--file-name-offset) border rounded-md bg-background">idempotent-consumer/main.go</span></pre>
+<p>在本机 Kafka + MySQL 8.4 上故意把同一事件连续发 5 遍，再起 10 个并发协程同时冲撞防重表与状态机发货，<code>-race</code> 实测结果如下：</p>
+<pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>=== 2. 验证方案 1（MySQL 防重表唯一索引 + 同事务加积分）：Kafka 重复投递 5 次 ===</span></span>
+<span class="line"><span>  Offset=0 | event=evt-paid-3001 首次处理成功 -> 积分 +100，手动 ACK</span></span>
+<span class="line"><span>  Offset=1 | event=evt-paid-3001 命中防重唯一键(1062) -> 跳过加积分，直接手动 ACK</span></span>
+<span class="line"><span>  Offset=2 | event=evt-paid-3001 命中防重唯一键(1062) -> 跳过加积分，直接手动 ACK</span></span>
+<span class="line"><span>  Offset=3 | event=evt-paid-3001 命中防重唯一键(1062) -> 跳过加积分，直接手动 ACK</span></span>
+<span class="line"><span>  Offset=4 | event=evt-paid-3001 命中防重唯一键(1062) -> 跳过加积分，直接手动 ACK</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 3. 并发压测方案 1：10 协程同时争抢同一条 evt-paid-3002 (+100 积分) ===</span></span>
+<span class="line"><span>  结果：首次入账=1 次，唯一键拦截=9 次，用户最终积分=200（预期 200）</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>=== 4. 并发压测方案 2（状态机条件更新）：10 协程同时消费订单 3001 发货事件 ===</span></span>
+<span class="line"><span>  结果：真正发货=1 次，RowsAffected=0 幂等跳过=9 次</span></span></code></pre>
+<p>到这里，一条消息怎么进磁盘、怎么不丢、怎么不怕重发，整条可靠投递的底座已经完全立住了。接下来在下篇里，我们继续处理线上真正让人半夜睡不着觉的那批消费治理问题：同一笔订单乱序、15 分钟自动关单的时间轮底层、一条脏 JSON 堵死整条分区、K8s 发版引发的 Rebalance 震荡，以及千万级消息积压时的应急救火。</p> </article> <hr class="my-8 border-dashed">  <div id="btt-btn-container" class="fixed inset-e-4 bottom-8 z-50 md:sticky md:inset-e-auto md:float-end md:me-1 translate-y-14 opacity-0 transition duration-500"> <button data-button="back-to-top" class="group bg-background relative px-2 py-1 size-14 rounded-full shadow-xl md:h-8 md:w-fit md:rounded-md md:shadow-none md:focus-visible:rounded-none md:bg-background/35 md:bg-clip-padding md:backdrop-blur-lg"> <span id="progress-indicator" class="absolute inset-0 -z-10 block size-14 scale-110 rounded-full bg-transparent md:hidden md:h-8 md:rounded-md"></span> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block rotate-90 md:hidden" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <span class="group-hover:text-accent sr-only text-sm md:not-sr-only"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M12 5v14M16 9l-4-4M8 9l4-4" /></svg> 回到顶部 </span> </button> </div> <script data-astro-rerun>
+  function backToTop() {
+    const rootElement = document.documentElement;
+    const btnContainer = document.querySelector("#btt-btn-container");
+    const backToTopBtn = document.querySelector("[data-button='back-to-top']");
+    const progressIndicator = document.querySelector("#progress-indicator");
+
+    if (!rootElement || !btnContainer || !backToTopBtn || !progressIndicator)
+      return;
+
+    backToTopBtn.addEventListener("click", () => {
+      document.body.scrollTop = 0;
+      document.documentElement.scrollTop = 0;
+    });
+
+    let lastVisible = null;
+    function handleScroll() {
+      const scrollTotal = rootElement.scrollHeight - rootElement.clientHeight;
+      const scrollTop = rootElement.scrollTop;
+      const scrollPercent = Math.floor((scrollTop / scrollTotal) * 100);
+
+      progressIndicator.style.setProperty(
+        "background-image",
+        `conic-gradient(var(--accent), var(--accent) ${scrollPercent}%, transparent ${scrollPercent}%)`
+      );
+
+      const isVisible = scrollTop / scrollTotal > 0.3;
+
+      if (isVisible !== lastVisible) {
+        btnContainer.classList.toggle("opacity-100", isVisible);
+        btnContainer.classList.toggle("translate-y-0", isVisible);
+        btnContainer.classList.toggle("opacity-0", !isVisible);
+        btnContainer.classList.toggle("translate-y-14", !isVisible);
+        lastVisible = isVisible;
+      }
+    }
+
+    let ticking = false;
+    document.addEventListener("scroll", () => {
+      if (!ticking) {
+        window.requestAnimationFrame(() => {
+          handleScroll();
+          ticking = false;
+        });
+        ticking = true;
+      }
+    });
+  }
+  backToTop();
+</script> <ul class="mt-4 mb-8 flex flex-wrap gap-4 sm:my-8"> <li> <a href="/tags/mq/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-1"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> MQ </a> </li><li> <a href="/tags/kafka/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-2"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Kafka </a> </li><li> <a href="/tags/rocketmq/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-3"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> RocketMQ </a> </li><li> <a href="/tags/mysql/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-4"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> MySQL </a> </li><li> <a href="/tags/分布式事务/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-5"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 分布式事务 </a> </li><li> <a href="/tags/幂等/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-6"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 幂等 </a> </li><li> <a href="/tags/go/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-7"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> Go </a> </li><li> <a href="/tags/复习/" class="flex items-center gap-0.5 border-foreground border-b-2 border-dashed hover:border-accent hover:text-accent hover:-mt-0.5 focus-visible:text-accent focus-visible:border-none text-sm" data-astro-transition-scope="astro-36ssibgs-8"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="opacity-80 size-4" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 9h14M5 15h14M11 4 7 20M17 4l-4 16" /></svg> 复习 </a> </li> </ul>  <hr class="my-8 border-dashed"> <div data-pagefind-ignore class="my-8 grid grid-cols-1 gap-6 sm:grid-cols-2"> <a href="/posts/go/mq-ordering-delay-rebalance-and-backlog/" class="flex w-full gap-1 hover:opacity-75"> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M5 12l6 6M5 12l6-6" /></svg> <div> <span>上一篇</span> <div class="text-accent/85 text-sm">从乱序毒丸到千万积压：重新理解消息队列消费治理</div> </div> </a> <a href="/posts/go/redis-mysql-high-concurrency-patterns/" class="flex w-full justify-end gap-1 text-end hover:opacity-75 sm:col-start-2"> <div> <span>下一篇</span> <div class="text-accent/85 text-sm">从缓存击穿到秒杀落库：重新理解 Redis × MySQL 高并发实战</div> </div> <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block flex-none rtl:rotate-180" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M5 12h14M13 18l6-6M13 6l6 6" /></svg> </a> </div> </main> <footer class="app-layout mt-auto"> <div class="border-border flex flex-col items-center justify-between border-t py-6 sm:flex-row-reverse sm:py-4"> <div class="flex flex-wrap items-center gap-1"> <a href="https://github.com/julesChu12/blog-code" title="示例代码仓库" class="group inline-flex items-center gap-1 hover:text-accent p-2 hover:rotate-6 sm:p-1">  <svg width="24" height="24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="inline-block size-6 scale-125 fill-transparent stroke-current stroke-2 opacity-90 group-hover:fill-transparent sm:scale-110" viewBox="0 0 24 24"><path stroke="none" d="M0 0h24v24H0z" /><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" /></svg> <span class="sr-only">示例代码仓库</span>  </a> </div> <div class="my-2 flex flex-col items-center whitespace-nowrap sm:flex-row"> <span> &#169; 2026</span> <span class="hidden sm:inline">&nbsp;|&nbsp;</span> <span>保留所有权利。</span> </div> </div> </footer>   <script type="module">const c="theme",n="light",o="dark";function s(){const e=localStorage.getItem(c);return e||(window.matchMedia("(prefers-color-scheme: dark)").matches?o:n)}let t=window.__theme?.value??s();function a(){localStorage.setItem(c,t),m()}function m(){const e=document.firstElementChild;e?.setAttribute("data-theme",t),e?.classList.toggle("dark",t===o),document.querySelector("#theme-btn")?.setAttribute("aria-label",t===o?"切换至浅色":"切换至深色");const r=window.getComputedStyle(document.body).backgroundColor;document.querySelector("meta[name='theme-color']")?.setAttribute("content",r)}function d(){m(),document.querySelector("#theme-btn")?.addEventListener("click",()=>{t=t===n?o:n,a()})}d();document.addEventListener("astro:after-swap",d);document.addEventListener("astro:before-swap",e=>{const r=document.querySelector("meta[name='theme-color']")?.getAttribute("content");r&&e.newDocument.querySelector("meta[name='theme-color']")?.setAttribute("content",r)});window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",({matches:e})=>{t=e?o:n,a()});</script> </body> </html> <script data-astro-rerun>
+  function addHeadingLinks() {
+    const headings = Array.from(
+      document.querySelectorAll("h2, h3, h4, h5, h6")
+    );
+    for (const heading of headings) {
+      heading.classList.add("group");
+      const link = document.createElement("a");
+      link.className =
+        "heading-link ms-2 no-underline opacity-75 md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100";
+      link.href = "#" + heading.id;
+
+      const span = document.createElement("span");
+      span.ariaHidden = "true";
+      span.innerText = "#";
+      link.appendChild(span);
+      heading.appendChild(link);
+    }
+  }
+  addHeadingLinks();
+
+  function attachCopyButtons() {
+    const copyButtonLabel = "复制";
+    const codeBlocks = Array.from(document.querySelectorAll("pre"));
+
+    for (const codeBlock of codeBlocks) {
+      const wrapper = document.createElement("div");
+      wrapper.style.position = "relative";
+
+      const computedStyle = getComputedStyle(codeBlock);
+      const hasFileNameOffset =
+        computedStyle.getPropertyValue("--file-name-offset").trim() !== "";
+
+      const topClass = hasFileNameOffset
+        ? "top-(--file-name-offset)"
+        : "-top-3";
+
+      const copyButton = document.createElement("button");
+      copyButton.className = `copy-code absolute end-3 ${topClass} rounded bg-muted border border-muted px-2 py-1 text-xs leading-4 text-foreground font-medium`;
+      copyButton.innerHTML = copyButtonLabel;
+      codeBlock.setAttribute("tabindex", "0");
+      codeBlock.appendChild(copyButton);
+
+      codeBlock?.parentNode?.insertBefore(wrapper, codeBlock);
+      wrapper.appendChild(codeBlock);
+
+      copyButton.addEventListener("click", async () => {
+        await copyCode(codeBlock, copyButton);
+      });
+    }
+
+    async function copyCode(block, button) {
+      const code = block.querySelector("code");
+      const text = code?.innerText;
+
+      try {
+        await navigator.clipboard.writeText(text ?? "");
+        button.innerText = "已复制";
+      } catch {
+        button.innerText = "请手动复制";
+      }
+
+      setTimeout(() => {
+        button.innerText = copyButtonLabel;
+      }, 700);
+    }
+  }
+  attachCopyButtons();
+
+  /** Accessible image lightbox for article images. */
+  function initLightbox() {
+    const article = document.getElementById("article");
+    if (!article) return;
+
+    const prefersReducedMotion = () =>
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    let overlay = null;
+    let lastFocused = null;
+
+    // Defer attribute mutations so they don't push the LCP timestamp.
+    // Event listeners below use delegation and don't need the attributes to exist yet.
+    requestAnimationFrame(() => {
+      const images = Array.from(article.querySelectorAll("img"));
+      for (const image of images) {
+        if (image.closest("a")) continue;
+        image.setAttribute("role", "button");
+        image.setAttribute("tabindex", "0");
+        image.setAttribute("aria-haspopup", "dialog");
+        image.setAttribute(
+          "aria-label",
+          image.alt ? `放大图片：${image.alt}` : "放大图片"
+        );
+      }
+    });
+
+    function open(src, alt, trigger) {
+      if (overlay) return;
+      lastFocused = trigger ?? document.activeElement;
+
+      overlay = document.createElement("div");
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-label", alt ? `图片预览：${alt}` : "图片预览");
+      overlay.className =
+        "fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70 backdrop-blur-sm opacity-0 transition-opacity duration-200 motion-reduce:transition-none";
+
+      const closeButton = document.createElement("button");
+      closeButton.type = "button";
+      closeButton.setAttribute("aria-label", "关闭图片预览");
+      closeButton.className =
+        "absolute end-4 top-4 rounded p-2 text-3xl leading-none text-white";
+      closeButton.innerHTML = "&#10005;";
+      closeButton.addEventListener("click", close);
+
+      const image = document.createElement("img");
+      image.src = src;
+      image.alt = "";
+      image.className =
+        "max-h-[90dvh] max-w-[90dvw] cursor-default object-contain";
+
+      overlay.append(closeButton, image);
+      overlay.addEventListener("click", e => {
+        if (e.target === overlay && currentScale <= 1) close();
+      });
+
+      let currentScale = 1;
+      let translateX = 0;
+      let translateY = 0;
+      let initialDist = 0;
+      let initialScale = 1;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panStartTranslateX = 0;
+      let panStartTranslateY = 0;
+      let lastTapTime = 0;
+
+      function applyTransform() {
+        image.style.transform = `scale(${currentScale}) translate(${translateX}px, ${translateY}px)`;
+      }
+
+      function resetTransform() {
+        currentScale = 1;
+        translateX = 0;
+        translateY = 0;
+        image.style.transform = "";
+      }
+
+      overlay.addEventListener(
+        "touchstart",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            initialDist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            initialScale = currentScale;
+          } else if (t.length === 1) {
+            const now = Date.now();
+            if (now - lastTapTime < 300) {
+              e.preventDefault();
+              if (currentScale > 1) {
+                resetTransform();
+              } else {
+                currentScale = 2;
+                translateX = 0;
+                translateY = 0;
+                applyTransform();
+              }
+              lastTapTime = 0;
+              panStartX = t[0].clientX;
+              panStartY = t[0].clientY;
+              panStartTranslateX = translateX;
+              panStartTranslateY = translateY;
+            } else {
+              lastTapTime = now;
+              if (currentScale > 1) {
+                panStartX = t[0].clientX;
+                panStartY = t[0].clientY;
+                panStartTranslateX = translateX;
+                panStartTranslateY = translateY;
+              }
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener(
+        "touchmove",
+        e => {
+          const t = e.touches;
+          if (t.length === 2) {
+            e.preventDefault();
+            const dist = Math.hypot(
+              t[1].clientX - t[0].clientX,
+              t[1].clientY - t[0].clientY
+            );
+            currentScale = Math.min(
+              4,
+              Math.max(1, initialScale * (dist / initialDist))
+            );
+            applyTransform();
+          } else if (t.length === 1) {
+            if (currentScale > 1) {
+              e.preventDefault();
+              translateX =
+                panStartTranslateX + (t[0].clientX - panStartX) / currentScale;
+              translateY =
+                panStartTranslateY + (t[0].clientY - panStartY) / currentScale;
+              const maxX = Math.max(
+                0,
+                (image.clientWidth - overlay.clientWidth / currentScale) / 2
+              );
+              const maxY = Math.max(
+                0,
+                (image.clientHeight - overlay.clientHeight / currentScale) / 2
+              );
+              translateX = Math.min(maxX, Math.max(-maxX, translateX));
+              translateY = Math.min(maxY, Math.max(-maxY, translateY));
+              applyTransform();
+            } else {
+              e.preventDefault();
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      overlay.addEventListener("touchend", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      overlay.addEventListener("touchcancel", e => {
+        if (e.touches.length === 0 && currentScale <= 1.05) {
+          resetTransform();
+        }
+      });
+
+      document.body.appendChild(overlay);
+      document.body.style.overflow = "hidden";
+      document.addEventListener("keydown", onKeyDown);
+      window.__closeLightbox = close;
+
+      requestAnimationFrame(() => overlay?.classList.add("opacity-100"));
+      closeButton.focus();
+    }
+
+    function close() {
+      if (!overlay) return;
+      const el = overlay;
+      overlay = null;
+      window.__closeLightbox = null;
+
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = "";
+      lastFocused?.focus();
+      lastFocused = null;
+
+      if (prefersReducedMotion()) {
+        el.remove();
+        return;
+      }
+      const remove = () => el.remove();
+      el.addEventListener("transitionend", remove, { once: true });
+      setTimeout(remove, 250); // fallback in case transitionend never fires
+      el.classList.remove("opacity-100");
+    }
+
+    function onKeyDown(e) {
+      if (e.key === "Escape") {
+        close();
+      } else if (e.key === "Tab") {
+        trapFocus(e);
+      }
+    }
+
+    // Keep keyboard focus inside the open dialog.
+    function trapFocus(e) {
+      if (!overlay) return;
+      const focusables = overlay.querySelectorAll(
+        'a[href], button, [tabindex]:not([tabindex="-1"])'
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+
+    function triggerFromEvent(e) {
+      const image = e.target.closest("img");
+      if (!image || !article.contains(image) || image.closest("a")) return null;
+      return image;
+    }
+
+    function activate(image) {
+      open(image.currentSrc || image.src, image.alt, image);
+    }
+
+    article.addEventListener("click", e => {
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+
+    article.addEventListener("keydown", e => {
+      if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+      const image = triggerFromEvent(e);
+      if (!image) return;
+      e.preventDefault();
+      activate(image);
+    });
+  }
+  initLightbox();
+
+  if (!window.__lightboxSwapBound) {
+    window.__lightboxSwapBound = true;
+    document.addEventListener("astro:before-swap", () =>
+      window.__closeLightbox?.()
+    );
+  }
+
+  document.addEventListener("astro:after-swap", () =>
+    window.scrollTo({ left: 0, top: 0, behavior: "instant" })
+  );
+</script>
