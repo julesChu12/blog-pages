@@ -166,6 +166,7 @@
 |
 </span>  </div> <article id="article" class="mt-8 w-full app-prose max-w-app prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)"> <p>Go 接口不需要通过 <code>implements</code> 声明，但这不意味着任何类型都能赋给任意接口。一个方法能否直接调用、一个类型能否满足接口、接口值为什么不等于 <code>nil</code>，需要分别从方法集和接口中的动态值来判断。</p>
 <p>本文先讨论语言行为，再结合 <strong>Go 1.25.8、macOS arm64</strong> 的源码解释一种运行时实现。布局、<code>itab</code> 和编译器优化属于实现细节，不应作为跨版本的语言保证。</p>
+<p>可运行代码见 <a href="https://github.com/julesChu12/blog-code/tree/main/go/interface">Interface 配套示例</a>。</p>
 <h2 id="目录">目录</h2>
 <p></p><details><summary>展开文章目录</summary><p></p>
 <ul>

@@ -347,7 +347,7 @@
 </ul>
 </li>
 </ol>
-<p>回头看开头的实验：500 / 10000 = <code>5%</code> 低于 <code>10%</code> 停手线，所以每轮抽完 20 个就收工了。</p>
+<p>回头看开头的实验：<code>activeExpireCycle</code>（<code>expire.c:447</code>）是根据<strong>当轮抽样结果</strong>（当轮 20 个样本里过期占比是否 <code>> 10%</code>）决定是否继续，而非直接读取全库比例。由于全库只有 500 / 10000 = <code>5%</code> 过期，绝大多数轮次抽到的 20 个样本不会超过 2 个，于是很快触发收工（只有少数轮次恰好抽中 ≥ 3 个时才会继续再抽一轮），所以几秒内大量死 key 仍留在内存中。</p>
 <blockquote><p><strong>两个直接工程结论</strong>：</p><ul>
 <li><strong>TTL 必须加随机抖动</strong>（如 <code>距离零点秒数 + rand(0, 300)</code>），否则零点大量 key 同时到期会触发定期删除顶着 25% CPU 上限连轴转，同时主库每删一条都会往从库复制通道灌一条 <code>DEL</code>，直接拉高主从延迟。</li>
 <li><strong>强业务截止时间交给业务字段</strong>：优惠券等场景在 JSON 值里自带 <code>end_time</code> 兜底判断，Redis TTL 只负责打散回收内存，既保零点 100% 精准失效又保系统平稳。</li>
@@ -355,7 +355,7 @@
 <h3 id="主从aof-与-lua-里的三个过期边界">主从、AOF 与 Lua 里的三个过期边界</h3>
 <ul>
 <li><strong>主从复制</strong>：<strong>从库绝不自己删过期 key</strong>（防主从时钟误差导致数据分叉），全等主库删除后合成 <code>DEL</code> 广播过来；但客户端读从库遇到已过期的 key 时，从库会逻辑上直接返回 <code>nil</code>（<code>db.c:2773-2802</code> 返回 <code>KEY_EXPIRED</code>），不吐脏数据。</li>
-<li><strong>AOF 与时钟跳变</strong>：相对时间 <code>EX 60</code> 写入 AOF 和发给从库前都会转成<strong>绝对毫秒时间戳 <code>PEXPIREAT</code></strong>（防重启重放给废券续命）。反过来，如果运维把服务器时钟突然拨快 2 小时，库里 2 小时内到期的缓存会瞬间集体失效。</li>
+<li><strong>AOF 与时钟跳变</strong>：带相对过期时间的命令在写入 AOF 和发给从库前都会转成<strong>绝对毫秒时间戳</strong>（防重启重放给废券续命）：<code>SET k v EX 60</code> 会改写传播为 <code>SET k v PXAT &#x3C;绝对毫秒时间戳></code>（<code>t_string.c:782-786</code>），单独执行的 <code>EXPIRE</code> / <code>PEXPIRE</code> 则改写为 <code>PEXPIREAT</code>。反过来，如果运维把服务器时钟突然拨快 2 小时，库里 2 小时内到期的缓存会瞬间集体失效。</li>
 <li><strong>Lua 脚本时间冻结</strong>：命令与整个 Lua 脚本执行期间，过期判断时钟冻结在入口那一刻（<code>commandTimeSnapshot</code>，<code>server.c:250-265</code>），不会前半段读到、后半段突然消失。</li>
 </ul>
 <h2 id="内存打满怎么踢人8-种策略与-24-bit-近似-lru--lfu">内存打满怎么踢人：8 种策略与 24 bit 近似 LRU / LFU</h2>
@@ -487,8 +487,8 @@
 
 
 
-<table><thead><tr><th><code>appendfsync</code></th><th>谁调 <code>fsync()</code></th><th>吞吐</th><th>断电丢数据边界</th></tr></thead><tbody><tr><td><code>always</code></td><td>主线程每圈同步 <code>fsync</code></td><td>极差（几千 QPS）</td><td>极少，但直接废掉 Redis 高吞吐</td></tr><tr><td><strong><code>everysec</code>（默认）</strong></td><td>后台 <strong><code>bio_aof</code></strong> 每秒刷一次</td><td><strong>高（推荐）</strong></td><td><strong>通常 ≤ 1 秒</strong>；磁盘卡死时<strong>可能丢 ~2 秒且卡主线程</strong></td></tr><tr><td><code>no</code></td><td>交给 OS 自行刷盘</td><td>最高</td><td>可能丢几十秒</td></tr></tbody></table>
-<p><strong><code>everysec</code> 著名的 2 秒反压坑</strong>（<code>aof.c:1147, 1191-1196</code>）：如果硬盘 IO 被打满、<code>bio_aof</code> 拿着文件锁做 <code>fsync()</code> 迟迟未完，主线程在 <code>beforeSleep</code> 里前 <strong>2 秒</strong> 会主动推迟 <code>write()</code> 先忍着继续接请求；一旦超过 <strong><code>2000 ms</code></strong> 还没完，主线程怕积压太多，硬着头皮强行调 <code>write()</code> → 立刻撞上文件锁，<strong>主线程跟着卡死</strong>，若此刻断电这 2 秒积压全丢。</p>
+<table><thead><tr><th><code>appendfsync</code></th><th>谁调 <code>fsync()</code></th><th>吞吐</th><th>断电丢数据边界</th></tr></thead><tbody><tr><td><code>always</code></td><td>主线程每圈同步 <code>fsync</code></td><td>极差（几千 QPS）</td><td>极少，但直接废掉 Redis 高吞吐</td></tr><tr><td><strong><code>everysec</code>（默认）</strong></td><td>后台 <strong><code>bio_aof</code></strong> 每秒刷一次</td><td><strong>高（推荐）</strong></td><td><strong>通常 ≤ 1 秒</strong>；磁盘卡死时主线程会先推迟 <code>write()</code> 约 2 秒再阻塞，<strong>实际损失取决于距上次成功 <code>fsync</code> 的时长</strong></td></tr><tr><td><code>no</code></td><td>交给 OS 自行刷盘</td><td>最高</td><td>可能丢几十秒</td></tr></tbody></table>
+<p><strong><code>everysec</code> 著名的 2 秒推迟反压机制</strong>（<code>aof.c:1147, 1190-1204</code>）：如果硬盘 IO 被打满、<code>bio_aof</code> 拿着文件锁做 <code>fsync()</code> 迟迟未完，主线程在 <code>beforeSleep</code> 里前 <strong>2 秒</strong> 会主动推迟 <code>write()</code> 先忍着继续接请求；一旦超过 <strong><code>2000 ms</code></strong> 还没完，主线程怕积压太多，不再推迟而强行调 <code>write()</code> → 此时可能被阻塞在磁盘 IO 上拖慢主线程。需要注意，<code>2000 ms</code> 只是主线程推迟 <code>write()</code> 的策略阈值，并不能直接推导出“最多只丢 2 秒”——断电实际丢失的数据范围取决于<strong>最后一次成功完成的 <code>fsync</code> 到断电之间的全部未刷盘写入</strong>。</p>
 <p>为了防止 AOF 文件无限膨胀，Redis 7.0+ / 8.4.2 全面升级为 <strong>Multi-Part AOF + 默认混合持久化（<code>aof-use-rdb-preamble yes</code>）</strong>，重写只需 4 步流水线（<code>aof.c:2516-2825</code>）：</p>
 <pre class="astro-code astro-code-themes min-light night-owl" style="--shiki-light:#24292eff;--shiki-dark:#d6deeb;--shiki-light-bg:#ffffff;--shiki-dark-bg:#011627; overflow-x: auto;--file-name-offset: -0.75rem;" tabindex="0" data-language="text"><code><span class="line"><span>1. 主线程先刷旧缓冲 -> 原地新开 2.incr.aof -> 然后才 fork()！（保证 fork 前归快照、fork 后归 2.incr，零内存缓冲）</span></span>
 <span class="line"><span>2. 子进程对着内存写临时底稿（默认直接写 RDB 二进制格式；若纯文本模式，集合每 64 个元素拆一条命令，每 4MB 增量 fsync）</span></span>

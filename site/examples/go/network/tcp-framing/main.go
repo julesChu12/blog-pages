@@ -37,6 +37,11 @@ func readFrame(r io.Reader) ([]byte, error) {
 	}
 	payload := make([]byte, n)
 	if _, err := io.ReadFull(r, payload); err != nil {
+		// 已读完合法的非零长度头，但正文 0 字节就遇到对端关闭时，io.ReadFull 会返回 io.EOF；
+		// 需转为 io.ErrUnexpectedEOF，避免调用方把它和帧边界处的正常关闭混为一谈。
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	return payload, nil

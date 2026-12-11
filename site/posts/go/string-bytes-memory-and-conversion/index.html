@@ -166,6 +166,7 @@
 |
 </span>  </div> <article id="article" class="mt-8 w-full app-prose max-w-app prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)"> <p>日常写 Go 时，字符串看似只是文本：用 <code>len</code> 获取长度，用 <code>range</code> 遍历，再根据需要转换成 <code>[]byte</code>。但遇到中文切片、循环拼接或并发读写时，理解字符串保存的到底是什么，就能避免不少误判。</p>
 <p>本文以 Go 语言规范为准。关于字符串布局、共享和编译器优化的描述，参考 <strong>Go 1.25.8、macOS arm64</strong> 的实现；这些细节可能随版本、架构和编译方式变化。</p>
+<p>可运行代码见 <a href="https://github.com/julesChu12/blog-code/tree/main/go/string">String 配套示例</a>。</p>
 <h2 id="目录">目录</h2>
 <p></p><details><summary>展开文章目录</summary><p></p>
 <ul>
